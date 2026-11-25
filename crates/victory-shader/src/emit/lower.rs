@@ -10618,6 +10618,10 @@ impl<'a> Lower<'a> {
                 let Operand::Vector { reg, .. } = *data else {
                     return Err("an image result");
                 };
+                // The console's query carries the array slice; DXIL's takes
+                // no coordinate past those the size divides (the level is
+                // the same in every slice).
+                cs[spatial..].fill(fu);
                 let f32t = self.s.t.f32;
                 for (k, ch) in (0..2u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
                     let clamped = self.s.m.bool(ch == 0);
