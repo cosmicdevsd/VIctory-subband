@@ -1271,6 +1271,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     {
         arrange(base, pages);
     }
+    let _stall = victory_gpu::stall::Mapping::begin();
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
@@ -1325,6 +1326,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let _stall = victory_gpu::stall::Mapping::begin();
     lift_thread();
     // The numbers, for `VICTORY_TEX_TRUTH` (off): they check where it
     // reads the title's own table of pool pages.
