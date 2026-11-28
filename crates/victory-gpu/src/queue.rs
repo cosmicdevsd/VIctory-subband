@@ -1239,7 +1239,8 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
+    // Gathered first: each page is checked against the title's CPU view of
+    // its heap before it is mapped (`crate::twin`).
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
     // By the page, what the batch maps (`crate::truth`; only with
     // `VICTORY_TEX_TRUTH` or `VICTORY_CLAMP_RESIDENT`, both off).
@@ -1247,12 +1248,9 @@ extern "system" fn copy_page_mappings(
     let truth = crate::truth::wanted();
     #[cfg(windows)]
     let mut pages: Vec<crate::truth::Mapping> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
-        }
-        None => map(to, from, len),
+    let mut gather = |to: u64, from: u64, len: u64| {
+        gathered.push((to, from, len));
+        true
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1278,18 +1276,23 @@ extern "system" fn copy_page_mappings(
                 }
             }
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => gather(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| gather(at + k * PAGE, source, PAGE)),
+                2 => gather(at, 0, len),
                 3 => true,
                 _ => false,
             };
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
+    #[cfg(windows)]
+    let gathered = crate::twin::before(gathered);
+    match crate::resource::many_page_mapper() {
+        Some(many) => ok &= many(&gathered),
+        None => ok &= gathered.iter().fold(true, |ok, &(to, from, len)| map(to, from, len) && ok),
     }
+    #[cfg(windows)]
+    crate::twin::mapped(crate::twin::calls(), &gathered);
     #[cfg(windows)]
     if truth {
         crate::truth::batch(pool, pool_pages, &pages);
