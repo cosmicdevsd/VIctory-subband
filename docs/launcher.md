@@ -44,7 +44,7 @@ is shown disabled and never sent.
 | Id | Kind | Default | Values and what they set | On this version |
 |---|---|---|---|---|
 | `profile` | choice | `series-s` | `series-s`, `series-x`: `play.ps1 -Console` | yes |
-| `image` | choice | `native` | `native`: the title's own upscaler (`VICTORY_UPSCALER=6`, from `play.ps1`); `dlss`: `VICTORY_DLSS=1`, `VICTORY_UPSCALER` unset | `dlss` no |
+| `image` | choice | `native` | `native`: the title's own upscaler (`VICTORY_UPSCALER=6`, from `play.ps1`); `dlss`: `VICTORY_DLSS=quality` (Quality, render scale 2/3), `VICTORY_UPSCALER` unset | yes |
 | `frame_generation` | toggle | off | `VICTORY_FRAMEGEN=1`; needs `image=dlss` (turning it on sets it; `image=native` turns it off) | no |
 | `reflex` | toggle | off | `VICTORY_REFLEX=on` | no |
 | `ray_tracing` | toggle | off | on: `play.ps1 -RayTracing` (`VICTORY_BVH_BUILDER=1`); off: `VICTORY_RT_MISS=1`, as `play.ps1` does | yes |

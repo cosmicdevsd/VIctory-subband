@@ -49,7 +49,7 @@
       "default": "native",
       "values": [
         { "value": "native", "effect": {} },
-        { "value": "dlss", "available": false, "note": "NVIDIA DLSS is on another branch", "effect": { "env": { "VICTORY_DLSS": "1", "VICTORY_UPSCALER": "" } } }
+        { "value": "dlss", "effect": { "env": { "VICTORY_DLSS": "quality", "VICTORY_UPSCALER": "" } } }
       ]
     },
     {

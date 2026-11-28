@@ -268,9 +268,10 @@ try {
     Test-Case 'an option or value not on this branch is refused with the reason' {
         $reflex = Get-LauncherOption -Id 'reflex'
         Test-Refused (Invoke-McpTestTool -Name 'launcher_enable' -Arguments ([ordered]@{ id = 'reflex' })) -Contains $reflex['note']
-        Test-Refused (Invoke-McpTestTool -Name 'launcher_set_option' -Arguments ([ordered]@{ id = 'image'; value = 'dlss' })) -Contains 'DLSS'
+        $frames = Get-LauncherOption -Id 'frame_generation'
+        Test-Refused (Invoke-McpTestTool -Name 'launcher_enable' -Arguments ([ordered]@{ id = 'frame_generation' })) -Contains $frames['note']
         $saved = Get-SavedOptions
-        if ($saved.Contains('reflex') -or $saved.Contains('image')) { 'an unavailable option was saved' }
+        if ($saved.Contains('reflex') -or $saved.Contains('frame_generation')) { 'an unavailable option was saved' }
     }
 
     Test-Case 'arguments outside the schema, a missing one and an unknown tool are -32602' {
