@@ -127,13 +127,15 @@ const MOST: usize = 12288;
 /// 320 MB of the card's memory.
 fn between() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
-    *BYTES.get_or_init(|| {
-        std::env::var("VICTORY_CARD_STEPS_BETWEEN_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|mb| (1..=64).contains(mb))
-            .map_or(BETWEEN, |mb| mb << 20)
-    })
+    *BYTES.get_or_init(|| between_of(std::env::var("VICTORY_CARD_STEPS_BETWEEN_MB").ok().as_deref()))
+}
+
+/// [`between`] for the switch's value.
+fn between_of(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| (1..=64).contains(mb))
+        .map_or(BETWEEN, |mb| mb << 20)
 }
 
 /// [`MOST`], or `VICTORY_CARD_STEPS_MOST=<n>` (1,024 to 262,144; unset: 12,288
@@ -143,13 +145,15 @@ fn between() -> u64 {
 /// with this bound.
 fn most() -> usize {
     static STEPS: OnceLock<usize> = OnceLock::new();
-    *STEPS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_STEPS_MOST")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|n| (1024..=262_144).contains(n))
-            .unwrap_or(MOST)
-    })
+    *STEPS.get_or_init(|| most_of(std::env::var("VICTORY_CARD_STEPS_MOST").ok().as_deref()))
+}
+
+/// [`most`] for the switch's value.
+fn most_of(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1024..=262_144).contains(n))
+        .unwrap_or(MOST)
 }
 
 /// Whether the buffer of each list of ours ([`Own`]) is kept for the run
@@ -1195,6 +1199,23 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limits' switches: unset, empty, out of bounds or not a number
+    /// leave them as they were.
+    #[test]
+    fn the_limits_stay_unless_set_within_bounds() {
+        assert_eq!(between_of(None), BETWEEN);
+        assert_eq!(between_of(Some("")), BETWEEN);
+        assert_eq!(between_of(Some("0")), BETWEEN);
+        assert_eq!(between_of(Some("65")), BETWEEN);
+        assert_eq!(between_of(Some(" 8 ")), 8 << 20);
+        assert_eq!(between_of(Some("64")), 64 << 20);
+        assert_eq!(most_of(None), MOST);
+        assert_eq!(most_of(Some("many")), MOST);
+        assert_eq!(most_of(Some("1023")), MOST);
+        assert_eq!(most_of(Some("262145")), MOST);
+        assert_eq!(most_of(Some("49152")), 49152);
+    }
 
     /// Writers of ranges in 64 MiB of address space, up to 64 KiB long, and
     /// asks of 256 bytes to 4 KiB: as the flights' declared ranges and the
