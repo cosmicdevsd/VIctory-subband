@@ -43,6 +43,25 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    if trim() {
+        let now = now();
+        lock(&TEXTURES).rested(now);
+        lock(&STAGING).rested(now);
+    }
+}
+
+/// Whether the empty blocks past those kept go at the look once a second
+/// ([`room`]), `VICTORY_POOL_TRIM=1`; without it they go when a piece is
+/// next taken, as before.
+///
+/// Up to [`SPARE_KEPT`] empty blocks (4 GiB) stay while the card is under
+/// 85 % of its budget. When render targets come (a world's first frames, a
+/// cutscene: made with no room test) the card passes its budget, and while
+/// the texture queue is refused for room no piece is taken, so nothing let
+/// the empty blocks go: they held the card's memory the targets needed.
+fn trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TRIM").is_some_and(|v| v == "1"))
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
@@ -665,6 +684,51 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// What of [`texture_room`] the room line for new textures
+/// (`crate::resource::room`) and the sweep of idle ones count as free:
+/// empty blocks whole, and of the gaps in blocks that hold textures the share
+/// `VICTORY_POOL_GAPS_PERCENT` says (0 to 100; without it all of them, as
+/// before).
+///
+/// A texture that does not fit a gap takes a new block, so gaps counted as
+/// free let the card's memory pass its budget while both say there is room.
+/// Measured in the city run of 28/11 (Series S, `jogar-dev.log`): 1,100 to
+/// 2,000 MB of texture blocks free after the first minutes in the world,
+/// 6,700 to 6,900 MB in use against budgets of 6,490 to 6,930 MB, "room for
+/// new textures: yes" at 6,726 MB of 6,661. With the Series X profile and its
+/// larger render targets (made with no room test) that is the card paging
+/// through the PC's memory.
+pub(crate) fn counted_room() -> u64 {
+    let percent = gaps_percent();
+    if percent >= 100 {
+        return texture_room();
+    }
+    let (empty, free) = {
+        let pool = lock(&TEXTURES);
+        let empty = pool.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count() as u64 * BLOCK;
+        (empty, (pool.blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed)))
+    };
+    counted(empty, free, percent)
+}
+
+/// [`counted_room`]'s arithmetic: `empty` bytes of empty blocks within `free`
+/// bytes no texture holds, and `percent` of the rest.
+fn counted(empty: u64, free: u64, percent: u64) -> u64 {
+    let empty = empty.min(free);
+    empty + (free - empty).saturating_mul(percent.min(100)) / 100
+}
+
+/// `VICTORY_POOL_GAPS_PERCENT` ([`counted_room`]): 100 unless set.
+fn gaps_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| {
+        std::env::var("VICTORY_POOL_GAPS_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(100, |p| p.min(100))
+    })
+}
+
 /// For the memory lines: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
@@ -929,6 +993,18 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn gaps_count_as_room_by_their_share() {
+        let mb = |n: u64| n << 20;
+        // 1,300 MB free, 128 of it in empty blocks.
+        assert_eq!(counted(mb(128), mb(1300), 100), mb(1300));
+        assert_eq!(counted(mb(128), mb(1300), 0), mb(128));
+        assert_eq!(counted(mb(128), mb(1300), 50), mb(128) + mb(1172) / 2);
+        // Never more than is free, whatever the share.
+        assert_eq!(counted(mb(200), mb(100), 0), mb(100));
+        assert_eq!(counted(0, mb(100), 400), mb(100));
     }
 
     #[test]
