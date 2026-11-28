@@ -70,6 +70,13 @@
   "option.image.value.native": "Native",
   "option.image.value.dlss": "DLSS",
 
+  "option.frame_rate.label": "Frame rate cap",
+  "option.frame_rate.hint": "30 is the game's own cap",
+  "option.frame_rate.value.30": "30",
+  "option.frame_rate.value.60": "60",
+  "option.frame_rate.value.120": "120",
+  "option.frame_rate.value.uncapped": "No cap",
+
   "option.frame_generation.label": "Generated frames",
   "option.frame_generation.hint": "Turns DLSS on too",
 
@@ -78,6 +85,9 @@
 
   "option.ray_tracing.label": "Ray tracing",
   "option.ray_tracing.hint": "Heavier",
+
+  "option.performance_panel.label": "Performance panel (F3)",
+  "option.performance_panel.hint": "Numbers in the corner of the picture; F3 hides them",
 
   "option.light_day_night.label": "Day and night light",
   "option.light_day_night.hint": "Takes the whitish look off the water by day",

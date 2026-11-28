@@ -48,6 +48,8 @@ is shown disabled and never sent.
 | `frame_generation` | toggle | off | `VICTORY_FRAMEGEN=1`; needs `image=dlss` (turning it on sets it; `image=native` turns it off) | no |
 | `reflex` | toggle | off | `VICTORY_REFLEX=on` | no |
 | `ray_tracing` | toggle | off | on: `play.ps1 -RayTracing` (`VICTORY_BVH_BUILDER=1`); off: `VICTORY_RT_MISS=1`, as `play.ps1` does | yes |
+| `frame_rate` | choice | `30` | `30`: nothing (the game's own cap); `60`: `VICTORY_FRAME_INTERVAL_US=16667`; `120`: `8333`; `uncapped`: `1000` | yes |
+| `performance_panel` | toggle | on | `VICTORY_PANEL=1`; off: `VICTORY_PANEL=0`. The engine draws its numbers in the corner; F3 hides them while the game is open | yes |
 | `light_day_night` | toggle | on | `VICTORY_AMBIENT_DAY=0.5:2`, `VICTORY_AMBIENT_CONTRAST=4:8`, `VICTORY_AMBIENT_CUT=3`, `VICTORY_AMBIENT_AIR_SOFT=1`, `VICTORY_AMBIENT_EDGE=4` | no (the ambient switches are not merged yet) |
 | `water_light` | toggle | on | off: `VICTORY_WATER_LIGHT=0` (read on cards of 32-lane waves) | yes |
 | `outdoor_brightness` | choice | `default` | `VICTORY_AMBIENT_OUTSIDE`: `default` 1:0.16, `darker` 1:0.08, `brighter` 1:0.25 | yes |
@@ -58,10 +60,12 @@ is shown disabled and never sent.
 | `capture_frames` | toggle | off | `VICTORY_CAPTURE=<settings folder>\captures`; needs `build=diag` (turning it on sets it; `build=release` turns it off) | yes |
 | `detailed_log` | toggle | off | `VICTORY_LOG=debug` (debug lines exist only in the diag build; the default filter is `info`) | yes |
 
-With every option at its default the run gets exactly the switches `scripts\play.ps1` sets
-with no parameter: `launcher.ps1 -Check` proves it by reading what `play.ps1` sets from the
-script itself and comparing. The launcher's build default is `release` (the build the
-README's benchmark is of; `play.ps1`'s own default is `diag`).
+With every option at its default the run gets the switches `scripts\play.ps1` sets
+with no parameter, plus `VICTORY_PANEL=1` (the performance panel, on unless it is turned
+off). The frame rate cap adds nothing at 30, the game's own cap. `launcher.ps1 -Check`
+proves it by reading what `play.ps1` sets from the script itself and comparing. The
+launcher's build default is `release` (the build the README's benchmark is of;
+`play.ps1`'s own default is `diag`).
 
 There is no "start from" choice: nothing on this branch picks between the last save and a
 new game.
@@ -111,7 +115,8 @@ scripts\launcher.ps1 -Snapshot play.png -View more -Language en   # the window d
 
 960 x 640, not resizable, in the colours and sizes of `scripts/launcher/tokens.json`. The
 **Play** view has the Play button (or **Choose the executable** while none is saved) and the
-options panel: profile, image, generated frames and ray tracing, **More options**, the GitHub
+options panel: profile, image, the frame rate cap, generated frames, ray tracing and the
+performance panel, **More options**, the GitHub
 link and the version. **More options** has every other option, by group, with **Restore the
 defaults**; a change is saved the moment it is made. Options that are not on this branch are
 drawn disabled and off, with "Not on this version yet". **Preparing** shows the four steps and a
@@ -265,8 +270,9 @@ ela pede o executável do jogo que você extraiu e guarda. **Jogar** confere se 
 `target\<build>\victory.exe` (se não houver, mostra o comando `cargo build` que o faz),
 traduz os shaders e aquece os pipelines só quando precisa, e abre o jogo pelo
 `scripts\play.ps1`. As opções ficam salvas em `%APPDATA%\VI-BR-PORT\launcher.json` assim que
-mudam, pela janela ou pelo servidor MCP; o padrão de todas dá exatamente o que o `play.ps1`
-usa sem parâmetros (`scripts\launcher.ps1 -Check` confere). Opções cujo código está em outro
+mudam, pela janela ou pelo servidor MCP; o padrão dá o que o `play.ps1`
+usa sem parâmetros, mais o painel de desempenho ligado (`VICTORY_PANEL=1`). O limite de
+fps em 30 não acrescenta chave (`scripts\launcher.ps1 -Check` confere). Opções cujo código está em outro
 branch (DLSS, quadros gerados, Reflex, luz de dia e de noite) aparecem desativadas e nunca são
 enviadas. No painel de opções ficam o link para a página do fork no GitHub e a versão
 (`v<versão> (<commit>)`); ao abrir, o pôr do sol aparece num fade a partir da cor da noite.

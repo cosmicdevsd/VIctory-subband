@@ -93,5 +93,15 @@
   "engine.builtin": "Looked for next to the launcher (the engine release's victory.exe).",
   "engine.choose": "Choose victory.exe",
   "engine.use_builtin": "Look next to the launcher",
-  "play.choose_engine": "Choose the engine"
+  "play.choose_engine": "Choose the engine",
+
+  "option.performance_panel.label": "Performance panel (F3)",
+  "option.performance_panel.hint": "Numbers in the corner of the picture; F3 hides them",
+
+  "option.frame_rate.label": "Frame rate cap",
+  "option.frame_rate.hint": "30 is the game's own cap",
+  "option.frame_rate.value.30": "30",
+  "option.frame_rate.value.60": "60",
+  "option.frame_rate.value.120": "120",
+  "option.frame_rate.value.uncapped": "No cap"
 }

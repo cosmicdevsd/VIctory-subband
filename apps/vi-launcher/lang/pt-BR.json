@@ -93,5 +93,15 @@
   "engine.builtin": "Procurada ao lado do launcher (o victory.exe da release da engine).",
   "engine.choose": "Escolher o victory.exe",
   "engine.use_builtin": "Procurar ao lado do launcher",
-  "play.choose_engine": "Escolher a engine"
+  "play.choose_engine": "Escolher a engine",
+
+  "option.performance_panel.label": "Painel de desempenho (F3)",
+  "option.performance_panel.hint": "Números no canto da imagem; F3 esconde",
+
+  "option.frame_rate.label": "Limite de fps",
+  "option.frame_rate.hint": "30 é o teto do próprio jogo",
+  "option.frame_rate.value.30": "30",
+  "option.frame_rate.value.60": "60",
+  "option.frame_rate.value.120": "120",
+  "option.frame_rate.value.uncapped": "Sem limite"
 }

@@ -116,6 +116,12 @@ mod tests {
     #[test]
     fn options_come_from_the_shared_files() {
         assert_eq!(get(Language::PortugueseBrazil, "group.image"), "Imagem");
+        assert_eq!(get(Language::PortugueseBrazil, "option.performance_panel.label"), "Painel de desempenho (F3)");
+        assert_eq!(get(Language::English, "option.performance_panel.label"), "Performance panel (F3)");
+        assert_eq!(get(Language::PortugueseBrazil, "option.frame_rate.label"), "Limite de fps");
+        assert_eq!(get(Language::English, "option.frame_rate.label"), "Frame rate cap");
+        assert_eq!(get(Language::PortugueseBrazil, "option.frame_rate.value.uncapped"), "Sem limite");
+        assert_eq!(get(Language::English, "option.frame_rate.value.uncapped"), "No cap");
         assert_eq!(fill(Language::English, "missing.key", &[]), "missing.key");
     }
 }

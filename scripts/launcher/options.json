@@ -53,6 +53,20 @@
       ]
     },
     {
+      "id": "frame_rate",
+      "kind": "choice",
+      "group": "performance",
+      "main": true,
+      "available": true,
+      "default": "30",
+      "values": [
+        { "value": "30", "effect": {} },
+        { "value": "60", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "16667" } } },
+        { "value": "120", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "8333" } } },
+        { "value": "uncapped", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "1000" } } }
+      ]
+    },
+    {
       "id": "frame_generation",
       "kind": "toggle",
       "group": "image",
@@ -84,6 +98,16 @@
       "default": false,
       "on": { "play": { "RayTracing": true } },
       "off": {}
+    },
+    {
+      "id": "performance_panel",
+      "kind": "toggle",
+      "group": "performance",
+      "main": true,
+      "available": true,
+      "default": true,
+      "on": { "env": { "VICTORY_PANEL": "1" } },
+      "off": { "env": { "VICTORY_PANEL": "0" } }
     },
     {
       "id": "light_day_night",
