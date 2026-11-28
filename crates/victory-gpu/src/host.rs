@@ -363,21 +363,23 @@ pub(crate) fn keep_freed() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
 }
 
-/// Whether the PC has little memory (`VICTORY_LOW_RAM=1`, or unset and at
-/// most 20 GiB of RAM; `=0`: never). On 16 GB the title's ~10 GB and our
-/// ~7.6 GB of PC memory shared with the card (RTX 2060 run, 2026-11-27) left
-/// 0.3 GB free and Windows paged the title out: the caches of memory kept
-/// "for later" are then smaller (scratch chunks, send memory, idle lists).
+/// Whether the PC has little memory (`VICTORY_LOW_RAM=1`; `=auto`: at most
+/// 20 GiB of RAM; default, unset or anything else: never, as the fork's
+/// `dev` reads it, so that a run without it is as before). On 16 GB the
+/// title's ~10 GB and our ~7.6 GB of PC memory shared with the card (RTX
+/// 2060 run, 2026-11-27) left 0.3 GB free and Windows paged the title out:
+/// the caches of memory kept "for later" are then smaller (scratch chunks,
+/// send memory, idle lists). `scripts/play.ps1 -LowRam` sets it to 1.
 pub(crate) fn low_ram() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("VICTORY_LOW_RAM").as_deref() {
             Ok("1") => true,
-            Ok("0") => false,
-            _ => total_physical_ram().is_some_and(|total| low_ram_for(total)),
+            Ok("auto") => total_physical_ram().is_some_and(low_ram_for),
+            _ => false,
         };
         if on {
-            tracing::info!("little PC memory: smaller caches of scratch, send memory and idle lists (VICTORY_LOW_RAM=0: as before)");
+            tracing::info!("little PC memory: smaller caches of scratch, send memory and idle lists (VICTORY_LOW_RAM unset: as before)");
         }
         on
     })

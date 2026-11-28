@@ -78,8 +78,9 @@ if ($LowVram) {
 if ($LowRam) {
     # 16 GB PCs (untested in the game): windows of title memory cut to what is asked (4.1 GB of PC
     # memory shared with the card were 4 MiB-grid windows on an RTX 2060 run), no command-list
-    # breadcrumbs. Smaller caches come from VICTORY_LOW_RAM, on by itself at <= 20 GiB.
+    # breadcrumbs, smaller caches of scratch, send memory and idle lists.
     $settings.VICTORY_WINDOW_KB = '256'; $settings.VICTORY_WINDOW_TAILS = '1'; $settings.VICTORY_D3D12_DRED = '0'
+    $settings.VICTORY_LOW_RAM = '1'
 }
 if ($InPlace) {
     # The card reads title memory where it is, no PC copy of its windows (up to ~3.7 GB less on
