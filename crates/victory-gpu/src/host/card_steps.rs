@@ -701,6 +701,45 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether a release build says why submissions were refused, by reason, and
+/// the most steps and bytes one submission had done this way, on a line
+/// beside the frame-rate line (`VICTORY_CARD_STEPS_WHY=1`; off by default:
+/// the reasons are named only by the diagnostics build's blame).
+///
+/// Why: in the city (run jogar-dev, 28 Nov) 0.3 to 1.1 submissions a frame
+/// were refused, and each stood some 40 ms until the flights had landed
+/// ("title memory read ... a fill of upload memory"): 12 to 37 ms a frame of
+/// the submitting thread, which holds the frame, and the card idle behind it
+/// while the next submissions were prepared. Which check refuses decides
+/// what to do about it (the limits [`MOST`] and [`BETWEEN`] are two of them).
+fn why_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_WHY"))
+}
+
+/// With [`why_on`], since the last frame-rate line: refusals by reason.
+static WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// With [`why_on`], since the last frame-rate line: the most steps and the most
+/// bytes of the buffer between that one submission had done on the card.
+static LARGEST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a refusal for `why` ([`why_on`]).
+fn refused_for(why: &'static str) {
+    if !why_on() {
+        return;
+    }
+    let mut all = WHY.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(w, _)| std::ptr::eq(*w, why) || *w == why) {
+        Some((_, n)) => *n += 1,
+        None => all.push((why, 1)),
+    }
+}
+
+/// Why a submission with flights in its way had nothing taken on the card:
+/// what is in the way is no copy or fill the plan looks at.
+const NOTHING_TAKEN: &str = "what is in the way is no copy or fill (nothing taken)";
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -761,12 +800,17 @@ impl Host {
             self.take_steps(&written, runs)
         };
         match taken {
-            Ok(taken) => taken,
+            Ok(taken) => {
+                if taken.is_none() {
+                    refused_for(NOTHING_TAKEN);
+                }
+                taken
+            }
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                refused_for(why);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -943,6 +987,10 @@ impl Host {
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        if why_on() {
+            LARGEST[0].fetch_max(chosen.len() as u64, Ordering::Relaxed);
+            LARGEST[1].fetch_max(end, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -1008,6 +1056,22 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    if why_on() {
+        let why = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut why: Vec<String> = why.iter().map(|(w, n)| format!("{w}: {:.2}", *n as f64 / frames)).collect();
+        if why.is_empty() {
+            why.push("none".into());
+        }
+        let [steps, bytes] = LARGEST.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "steps on the card, per frame, submissions refused by why (VICTORY_CARD_STEPS_WHY): {}; the largest one done this way: \
+             {steps} steps, {} KB of the buffer between (at most {} steps, {} KB)",
+            why.join(", "),
+            bytes / 1024,
+            MOST,
+            BETWEEN / 1024
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
