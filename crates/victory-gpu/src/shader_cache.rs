@@ -112,6 +112,8 @@ fn build() -> [u8; 32] {
             "VICTORY_NULL_FILL_VALUE",
             // Whether the ray-tracing node test always misses.
             "VICTORY_RT_MISS",
+            // The order of `v_div_fixup_f32`'s special cases.
+            "VICTORY_DIV_FIXUP_ZERO_FIRST",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
