@@ -59,7 +59,8 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
+    let build = victory_game::identify(&hash);
+    match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
@@ -213,6 +214,9 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    if execute && key_prompts_asked() {
+        show_keys_in_prompts(&image, build);
+    }
     if execute {
         if let Some(interval_us) = victory_hle::protected_interval_us() {
             crate::title_patch::frame_timing::apply(&image, interval_us)?;
@@ -260,6 +264,36 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Keyboard keys in the title's prompts: on with mouse and keyboard
+/// (`VICTORY_MNK_BINDINGS`, as `play.ps1 -MouseKeyboard` and the launcher
+/// set it) or with `VICTORY_KEY_PROMPTS=1`; `VICTORY_KEY_PROMPTS=0` turns
+/// them off. Gamepad pictures otherwise.
+#[cfg(windows)]
+fn key_prompts_asked() -> bool {
+    match std::env::var("VICTORY_KEY_PROMPTS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => std::env::var_os("VICTORY_MNK_BINDINGS").is_some_and(|file| !file.is_empty()),
+    }
+}
+
+#[cfg(windows)]
+fn show_keys_in_prompts(
+    image: &victory_loader::LoadedImage,
+    build: Option<&victory_game::KnownBuild>,
+) {
+    let Some(build) = build else {
+        println!("prompts        gamepad pictures: keyboard prompts require a known build");
+        return;
+    };
+    // SAFETY: the original executable's hash matched this build. The mapped
+    // image is bound and no title thread is running yet.
+    match unsafe { victory_game::prompts::hook::install(image, build.key_prompts) } {
+        Ok(()) => println!("prompts        keyboard keys: hook placed"),
+        Err(refused) => println!("prompts        gamepad pictures: {refused}"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
