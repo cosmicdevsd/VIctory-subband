@@ -3518,7 +3518,15 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
-                None
+                // A texture: until a draw or the texture pass makes it, the
+                // neutral texture rather than a null view, which reads zeros
+                // (black for a frame or more: issue 14), as
+                // [`HostHeap::texture_slot_show_after`] shows it meanwhile
+                // (`VICTORY_HOLD_UNTIL_READY=1`; off: null).
+                (!self.sampler && crate::resource::hold_until_ready() && is_texture_view(&view))
+                    .then(|| neutral_for(&view, self.at(index)))
+                    .flatten()
+                    .map(Some)
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
@@ -3528,7 +3536,10 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            if later && kept.is_some() {
+                LATE[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.twin_made(index, kept.is_some() && !later && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
