@@ -72,6 +72,8 @@ if ($LowVram) {
     # sampled textures: ~280 -> ~100 ms a frame on a GTX 1660 6 GB (Impre-visible/victory-gtx1660).
     $settings.VICTORY_CARD_BUFFERS_MB = '1024'; $settings.VICTORY_CARD_WINDOWS_MB = '256'
     $settings.VICTORY_TEXTURE_MIP_DROP = '1'
+    # Pieces of staging go to the fullest block, and few empty blocks are kept on a small card.
+    $settings.VICTORY_POOL_FULLEST = '1'
 }
 if ($LowRam) {
     # 16 GB PCs (untested in the game): windows of title memory cut to what is asked (4.1 GB of PC

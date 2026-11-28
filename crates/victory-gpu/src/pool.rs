@@ -42,18 +42,28 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    SPARES.store(spares(memory, crate::host::keep_freed(), fullest()), Ordering::Relaxed);
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, by_card: bool) -> usize {
     match memory {
-        // Empty blocks are card memory no texture uses: an eighth of the
-        // budget at most (6 GB card, ~4.3 GB budget: 8 blocks, not 64).
+        // Empty blocks are card memory no texture uses: with `by_card` an
+        // eighth of the budget at most (6 GB card, ~4.3 GB budget: 8 blocks,
+        // not 64).
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
-            SPARE_KEPT.min((budget / BLOCK / 8) as usize).max(SPARE)
+            if by_card { SPARE_KEPT.min((budget / BLOCK / 8) as usize).max(SPARE) } else { SPARE_KEPT }
         }
         _ => SPARE,
     }
+}
+
+/// Whether pieces go to the fullest block they fit in and the empty blocks
+/// kept are an eighth of the card's budget at most (`VICTORY_POOL_FULLEST=1`,
+/// what `scripts/play.ps1 -LowVram` sets; default 0: the first block with
+/// room, and [`SPARE_KEPT`], as before).
+fn fullest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULLEST").is_some_and(|v| v == "1"))
 }
 
 /// Milliseconds until a piece given back is used again. (It was three
@@ -194,11 +204,13 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Pieces go to the fullest block, whatever [`fullest`] says (tests).
+    fullest: bool,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, fullest: false }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -226,22 +238,35 @@ impl<B: Clone> Pool<B> {
         // The fullest ripe block it fits in, so that pieces gather in few
         // blocks and the others empty and go: the first with room spread
         // them, and blocks holding a few textures each kept ~3 GB of a 6 GB
-        // card committed and empty (Marvisak/VIctory#3552).
-        let fullest = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, b)| {
-                let b = b.as_ref()?;
-                (ripe.is(b) && b.free.fits(len, align)).then(|| (b.free.free_bytes(), i))
-            })
-            .min()
-            .map(|(_, i)| i);
+        // card committed and empty (Marvisak/VIctory#3552). Without
+        // [`fullest`], the first ripe block with room, as before.
         let mut found = None;
-        if let Some(i) = fullest
-            && let Some(start) = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align))
-        {
-            found = Some((i, start));
+        if self.fullest || fullest() {
+            let fullest = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    (ripe.is(b) && b.free.fits(len, align)).then(|| (b.free.free_bytes(), i))
+                })
+                .min()
+                .map(|(_, i)| i);
+            if let Some(i) = fullest
+                && let Some(start) = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align))
+            {
+                found = Some((i, start));
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
         }
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -579,18 +604,23 @@ mod tests {
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
         const GB: u64 = 1 << 30;
-        assert_eq!(spares(Some([100 * GB, 84 * GB, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100 * GB, 85 * GB, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100 * GB, 10 * GB, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
-        // A small card keeps an eighth of its budget in empty blocks.
-        assert_eq!(spares(Some([4 * GB, GB, 0, 0]), true), 8);
-        assert_eq!(spares(Some([GB / 4, 0, 0, 0]), true), SPARE);
+        for by_card in [false, true] {
+            assert_eq!(spares(Some([100 * GB, 84 * GB, 0, 0]), true, by_card), SPARE_KEPT);
+            assert_eq!(spares(Some([100 * GB, 85 * GB, 0, 0]), true, by_card), SPARE);
+            assert_eq!(spares(Some([100 * GB, 10 * GB, 0, 0]), false, by_card), SPARE);
+            assert_eq!(spares(None, true, by_card), SPARE);
+        }
+        // With `VICTORY_POOL_FULLEST` a small card keeps an eighth of its
+        // budget in empty blocks; without, as many as a large one.
+        assert_eq!(spares(Some([4 * GB, GB, 0, 0]), true, true), 8);
+        assert_eq!(spares(Some([GB / 4, 0, 0, 0]), true, true), SPARE);
+        assert_eq!(spares(Some([4 * GB, GB, 0, 0]), true, false), SPARE_KEPT);
     }
 
     #[test]
     fn pieces_go_to_the_fullest_block_so_the_others_empty() {
         let mut pool: Pool<u32> = Pool::new(SPARE);
+        pool.fullest = true;
         let made = std::cell::Cell::new(0);
         let make = || {
             made.set(made.get() + 1);
