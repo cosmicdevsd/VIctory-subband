@@ -148,7 +148,7 @@ jobs:
             echo "vi_channel=$([ "$channel" = dev ] && echo dev || true)"
             echo "date=$(date -u +%F)"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: notes
           path: notes.md
@@ -187,7 +187,7 @@ jobs:
         run: |
           if ($env:ENGINE -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle -NoLauncher }
           if ($env:LAUNCHER -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: bundle/*.zip
@@ -225,7 +225,7 @@ jobs:
           cp target/release/VI-BR-Launcher "$out/"
           cp LICENSE "$out/"
           (cd "$out" && zip -r "../${PREFIX}VI-BR-PORT-$VERSION-linux-x64.zip" .)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x64
           path: bundle/${{ needs.plan.outputs.prefix }}VI-BR-PORT-${{ needs.plan.outputs.version }}-linux-x64.zip
@@ -242,7 +242,7 @@ jobs:
       LAUNCHER: ${{ needs.plan.outputs.launcher }}
       ENGINE: ${{ needs.plan.outputs.engine }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: bundles
           pattern: "*-x64"
@@ -275,7 +275,7 @@ jobs:
             (cd bundles && sha256sum ${PREFIX}VIctory-*.zip) > engine/SHA256SUMS
             cp bundles/${PREFIX}VIctory-*.zip engine/
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-files
           path: |
@@ -298,11 +298,11 @@ jobs:
       CHANNEL: ${{ needs.plan.outputs.channel }}
       DAY: ${{ needs.plan.outputs.date }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-files
           path: out
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: notes
           path: .
@@ -336,14 +336,14 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-files
           path: files
       - run: mkdir -p site && cp files/launcher/latest.json site/
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
