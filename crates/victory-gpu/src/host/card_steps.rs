@@ -633,6 +633,45 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
+/// Whether the fills a submission has done on the card find where their bytes
+/// go with one lock of each list, and make their slots with one taking of
+/// the heaps' lock for some at a time (`VICTORY_STEP_SLOTS_BATCHED=1`; off by
+/// default: a list looked for and locked, and the heaps' lock taken and the
+/// heap looked for, for each fill).
+///
+/// Why: 10,000 to 17,000 fills a frame are done on the card in a street (run
+/// jogar-dev, 28 Nov), on the submitting thread for the first part and on
+/// eight threads it waits for in the second. The same steps, slots and views
+/// are made either way.
+fn slots_batched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STEP_SLOTS_BATCHED"))
+}
+
+/// [`fill_to`] for each of `wanted` (a list by address, a place in it), each
+/// list locked once.
+fn fills_to(runs: &[&HostList], wanted: impl Iterator<Item = (usize, usize)>) -> HashMap<(usize, usize), FillTo> {
+    let mut by_list: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (list, i) in wanted {
+        by_list.entry(list).or_default().push(i);
+    }
+    let mut out = HashMap::default();
+    for list in runs {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
+        // (A list named twice is looked at once.)
+        let Some(places) = by_list.remove(&at) else {
+            continue;
+        };
+        let deferred = list.deferred();
+        for i in places {
+            if let Some(Step::Fill(_, _, _, Some(to))) = deferred.copies.get(i) {
+                out.insert((at, i), to.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
@@ -886,6 +925,12 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
+        let fills = slots_batched().then(|| {
+            fills_to(
+                runs,
+                chosen.iter().filter(|&&(i, _)| matches!(does[i], Does::Fill { .. })).map(|&(i, _)| steps[i]),
+            )
+        });
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -940,7 +985,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fills.as_ref().map_or_else(|| fill_to(runs, steps[i]), |fills| fills.get(&steps[i]).cloned()) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -1013,6 +1058,19 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
+            if slots_batched() {
+                let mine: Vec<(usize, u32, u64, u32)> = ops
+                    .iter()
+                    .filter_map(|op| match &op.to {
+                        To::Slot(heap, index) if *index as usize / 4 % parts == part => {
+                            Some((*heap, *index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                crate::descriptor::constant_slots(&mine, &own.between, !buffers_kept());
+                return;
+            }
             for op in &ops {
                 if let To::Slot(heap, index) = &op.to
                     && *index as usize / 4 % parts == part
