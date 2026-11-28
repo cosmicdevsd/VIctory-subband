@@ -12,7 +12,7 @@
 //! Mono convolutions of 1024-frame blocks, the only kind the title has been
 //! seen to use, are computed here ([`convolve`]): reverb, and the speakers in
 //! the world (TVs, phone calls), whose sound goes through the DSP alone.
-//! `VICTORY_DSP_CONVOLVE=0` turns that off.
+//! `VICTORY_DSP_CONVOLVE=1` turns that on (off by default: zeros, as before).
 // shortcut: stereo and 512-frame convolutions and the other block transforms
 // are not computed; their outputs are zeros.
 #![allow(non_snake_case)]
@@ -27,10 +27,21 @@ use crate::{HleModule, hle_export};
 
 mod convolve;
 
-/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
+/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=1`; off by
+/// default while it is tried in the game: their outputs stay zeros).
 fn convolve_on() -> bool {
+    #[cfg(test)]
+    if TEST_CONVOLVE.get() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`convolve_on`], for its thread only.
+    static TEST_CONVOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
@@ -355,6 +366,7 @@ mod tests {
 
     #[test]
     fn a_mono_convolution_is_computed() {
+        TEST_CONVOLVE.set(true);
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(XDspConnectWithMaximumStreamLimit(base.as_mut_ptr().cast(), 0x10_0000, 24, 0x80, 1, &mut dsp), S_OK);
