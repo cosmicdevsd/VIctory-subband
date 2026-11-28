@@ -2221,13 +2221,15 @@ pub struct WorkingSet {
 /// Bytes of [`WorkingSet`] the oldest layout has.
 const WORKING_SET_OLD: usize = 0x50;
 
-/// Whether the whole current structure is written (default), or only the
-/// first 0x50 bytes as before (`VICTORY_WORKING_SET_FULL=0`). A title built
-/// against an older kit passes a smaller buffer; the logs show it asking
-/// 3 times in all, for the title bit only (0x20000001).
+/// Whether the whole current structure is written
+/// (`VICTORY_WORKING_SET_FULL=1`), or only the first 0x50 bytes as before
+/// (unset, the default). A title built against an older kit passes a
+/// smaller buffer, and the whole structure would write past it on its
+/// stack; the logs show it asking 3 times in all, for the title bit only
+/// (0x20000001).
 fn working_set_full() -> bool {
     static FULL: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_WORKING_SET_FULL").is_none_or(|v| v != "0"));
+        LazyLock::new(|| std::env::var_os("VICTORY_WORKING_SET_FULL").is_some_and(|v| v == "1"));
     *FULL
 }
 
@@ -2487,10 +2489,11 @@ mod tests {
                 assert!(room[0x50..0x78].iter().all(|b| *b == canary));
             }
         }
-        // The call fills the peak.
+        // The call fills the peak, with VICTORY_WORKING_SET_FULL=1 (off by
+        // default: then the old part only, and the peak stays 0).
         let mut got = WorkingSet::default();
         assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut got), 1);
-        assert!(got.title_used_peak >= got.title_used);
+        assert!(!working_set_full() || got.title_used_peak >= got.title_used);
     }
     #[test]
     fn commit_limit_report_includes_request_and_system_commit() {
