@@ -74,34 +74,46 @@ function Get-LauncherSceneXaml {
     return $x.ToString()
 }
 
-# A choice drawn as segmented buttons (the Play view's panel).
+# A choice drawn as segmented buttons (the Play view's panel), two to a row: a
+# third value would be narrower than its label in the panel.
 function Get-LauncherSegmentsXaml {
     param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)]$Option)
     $id = $Option['id']
     $values = @(Get-LauncherOptionValues -Option $Option)
     $gap = Get-LauncherSpace 8
-    $columns = @()
-    $cells = @()
-    for ($i = 0; $i -lt $values.Count; $i++) {
-        if ($i -gt 0) { $columns += ('<ColumnDefinition Width="{0}"/>' -f $gap) }
-        $columns += '<ColumnDefinition Width="*"/>'
-        $v = $values[$i]
-        $name = Add-LauncherViewControl -Context $Context -Kind 'segment' -Id $id -Value $v -View 'play'
-        $text = Get-LauncherViewText -Context $Context -Key "option.$id.value.$v"
-        $extra = ''
-        if (-not (Test-LauncherValueAvailable -Option $Option -Value $v)) {
-            $extra = ' IsEnabled="False" ToolTip="' + (Get-LauncherViewText -Context $Context -Key 'common.unavailable') + '"'
+    $grids = New-Object System.Text.StringBuilder
+    for ($start = 0; $start -lt $values.Count; $start += 2) {
+        $columns = New-Object System.Collections.Generic.List[string]
+        $cells = New-Object System.Collections.Generic.List[string]
+        $count = 2
+        if ($start + 1 -ge $values.Count) { $count = 1 }
+        for ($j = 0; $j -lt $count; $j++) {
+            if ($j -gt 0) { [void]$columns.Add(('<ColumnDefinition Width="{0}"/>' -f $gap)) }
+            [void]$columns.Add('<ColumnDefinition Width="*"/>')
+            $v = [string]$values[$start + $j]
+            $name = Add-LauncherViewControl -Context $Context -Kind 'segment' -Id $id -Value $v -View 'play'
+            $text = Get-LauncherViewText -Context $Context -Key "option.$id.value.$v"
+            $extra = ''
+            if (-not (Test-LauncherValueAvailable -Option $Option -Value $v)) {
+                $extra = ' IsEnabled="False" ToolTip="' + (Get-LauncherViewText -Context $Context -Key 'common.unavailable') + '"'
+            }
+            [void]$cells.Add(('<ToggleButton x:Name="{0}" Grid.Column="{1}" Style="{{StaticResource Toggle.Segment}}" Content="{2}" AutomationProperties.Name="{2}"{3}/>' -f $name, ($j * 2), $text, $extra))
         }
-        $cells += ('<ToggleButton x:Name="{0}" Grid.Column="{1}" Style="{{StaticResource Toggle.Segment}}" Content="{2}" AutomationProperties.Name="{2}"{3}/>' -f $name, ($i * 2), $text, $extra)
+        $below = '0'
+        if ($start + 2 -lt $values.Count) { $below = $gap }
+        [void]$grids.AppendLine(('<Grid Margin="0,0,0,{0}">' -f $below))
+        [void]$grids.AppendLine(('  <Grid.ColumnDefinitions>{0}</Grid.ColumnDefinitions>' -f ($columns -join '')))
+        foreach ($c in $cells) { [void]$grids.AppendLine(('  {0}' -f $c)) }
+        [void]$grids.AppendLine('</Grid>')
     }
     $caption = Format-LauncherDisplayText -Text (Get-LauncherText -Key "option.$id.label" -Language $Context.Language) -Language $Context.Language
+    $name = Get-LauncherViewText -Context $Context -Key "option.$id.label"
     return @"
 <StackPanel Margin="0,0,0,$(Get-LauncherSpace 18)">
   <TextBlock Style="{StaticResource Text.Caption}" Text="$(ConvertTo-LauncherXmlText $caption)" Margin="0,0,0,$gap"/>
-  <Grid AutomationProperties.Name="$(Get-LauncherViewText -Context $Context -Key "option.$id.label")">
-    <Grid.ColumnDefinitions>$($columns -join '')</Grid.ColumnDefinitions>
-    $($cells -join "`n    ")
-  </Grid>
+  <StackPanel AutomationProperties.Name="$name">
+    $($grids.ToString())
+  </StackPanel>
 </StackPanel>
 "@
 }
@@ -207,11 +219,8 @@ function Get-LauncherPlayViewXaml {
     <Button x:Name="ChangeGameButton" Style="{StaticResource Button.Link}" HorizontalAlignment="Left" Margin="0,$s8,0,0" Foreground="{StaticResource Brush.textMuted}" Content="$(Get-LauncherViewText -Context $Context -Key 'play.change_game')"/>
   </StackPanel>
   <Border Grid.Column="1" Style="{StaticResource Border.Panel}" Padding="{StaticResource Thickness.panel}">
-    <DockPanel LastChildFill="False">
+    <DockPanel>
       <TextBlock DockPanel.Dock="Top" Style="{StaticResource Text.Display}" FontSize="{StaticResource FontSize.titleSmall}" Margin="0,0,0,$s18" Text="$title"/>
-      <StackPanel DockPanel.Dock="Top">
-        $($panel.ToString())
-      </StackPanel>
       <DockPanel DockPanel.Dock="Bottom" MinHeight="{StaticResource Layout.linkRowHeight}">
         <Button x:Name="GithubButton" DockPanel.Dock="Left" Style="{StaticResource Button.Link}" AutomationProperties.Name="$(Get-LauncherViewText -Context $Context -Key 'panel.github.name')" ToolTip="https://github.com/edsuuu/VI-BR-PORT">
           <StackPanel Orientation="Horizontal">
@@ -227,6 +236,11 @@ function Get-LauncherPlayViewXaml {
           <TextBlock VerticalAlignment="Center" Text="$(Get-LauncherViewText -Context $Context -Key 'panel.more')"/>
         </DockPanel>
       </Button>
+      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+        <StackPanel>
+          $($panel.ToString())
+        </StackPanel>
+      </ScrollViewer>
     </DockPanel>
   </Border>
 </Grid>

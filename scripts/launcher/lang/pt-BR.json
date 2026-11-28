@@ -70,6 +70,13 @@
   "option.image.value.native": "Nativa",
   "option.image.value.dlss": "DLSS",
 
+  "option.frame_rate.label": "Limite de fps",
+  "option.frame_rate.hint": "30 é o teto do próprio jogo",
+  "option.frame_rate.value.30": "30",
+  "option.frame_rate.value.60": "60",
+  "option.frame_rate.value.120": "120",
+  "option.frame_rate.value.uncapped": "Sem limite",
+
   "option.frame_generation.label": "Quadros gerados",
   "option.frame_generation.hint": "Liga o DLSS junto",
 
@@ -78,6 +85,9 @@
 
   "option.ray_tracing.label": "Ray tracing",
   "option.ray_tracing.hint": "Mais pesado",
+
+  "option.performance_panel.label": "Painel de desempenho (F3)",
+  "option.performance_panel.hint": "Números no canto da imagem; F3 esconde",
 
   "option.light_day_night.label": "Luz de dia e de noite",
   "option.light_day_night.hint": "Tira o esbranquiçado da água de dia",

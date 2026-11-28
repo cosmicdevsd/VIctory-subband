@@ -1,6 +1,7 @@
 # The launcher's self-check, with no window and nothing started: the data files are valid,
 # every option round-trips through the saved file, the rules between options hold, the
-# defaults resolve to exactly what scripts\play.ps1 sets with no parameter, and the language
+# defaults resolve to what scripts\play.ps1 sets with no parameter (plus the performance
+# panel, which is on by default), and the language
 # files have the same keys. It works on a settings file of its own (VICTORY_LAUNCHER_CONFIG
 # when set, else a new temporary one), never on the user's.
 #   powershell -File scripts\launcher\Test-Launcher.ps1     (or: scripts\launcher.ps1 -Check)
@@ -135,7 +136,11 @@ try {
     Test-Case 'the defaults resolve to exactly what scripts\play.ps1 sets with no parameter' {
         $settings = Reset-LauncherConfig
         $run = Resolve-LauncherRun -Settings $settings
-        Compare-LauncherMaps -Expected (Get-PlayScriptSettings) -Actual $run['Environment'] -What 'the launcher'
+        # The performance panel is on by default and is not one of play.ps1's switches.
+        $expected = Get-PlayScriptSettings
+        $expected['VICTORY_PANEL'] = '1'
+        Compare-LauncherMaps -Expected $expected -Actual $run['Environment'] -What 'the launcher'
+        if ($run['Environment'].Contains('VICTORY_FRAME_INTERVAL_US')) { 'the game''s 30 cap set a frame interval' }
         if ($run['Console'] -ne 'series-s') { "console $($run['Console'])" }
         if ($run['RayTracing']) { 'ray tracing on' }
     }
@@ -143,7 +148,9 @@ try {
     Test-Case 'ray tracing resolves to what scripts\play.ps1 -RayTracing sets' {
         $settings = Set-LauncherOption -Id 'ray_tracing' -Value 'on'
         $run = Resolve-LauncherRun -Settings $settings
-        Compare-LauncherMaps -Expected (Get-PlayScriptSettings -RayTracing) -Actual $run['Environment'] -What 'the launcher'
+        $expected = Get-PlayScriptSettings -RayTracing
+        $expected['VICTORY_PANEL'] = '1'
+        Compare-LauncherMaps -Expected $expected -Actual $run['Environment'] -What 'the launcher'
         if (-not $run['RayTracing']) { 'play.ps1 is not given -RayTracing' }
         $null = Reset-LauncherConfig
     }

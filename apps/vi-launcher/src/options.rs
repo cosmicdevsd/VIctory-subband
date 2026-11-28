@@ -258,6 +258,28 @@ mod tests {
         assert!(!r.env.contains_key("VICTORY_BVH_BUILDER"));
     }
 
+    /// The performance panel is on unless switched off (`VICTORY_PANEL`). 30
+    /// is the game's own cap and sets nothing; the other caps are the
+    /// engine's frame interval, which this branch only hands over.
+    #[test]
+    fn the_panel_and_the_frame_cap() {
+        let r = run(&Map::new(), &[], "");
+        assert_eq!(r.env["VICTORY_PANEL"], "1");
+        assert!(!r.env.contains_key("VICTORY_FRAME_INTERVAL_US"));
+        let mut saved = Map::new();
+        set(&mut saved, "performance_panel", Value::Bool(false));
+        set(&mut saved, "frame_rate", Value::String("60".into()));
+        let r = run(&saved, &[], "");
+        assert_eq!(r.env["VICTORY_PANEL"], "0");
+        assert_eq!(r.env["VICTORY_FRAME_INTERVAL_US"], "16667");
+        set(&mut saved, "frame_rate", Value::String("120".into()));
+        assert_eq!(run(&saved, &[], "").env["VICTORY_FRAME_INTERVAL_US"], "8333");
+        set(&mut saved, "frame_rate", Value::String("uncapped".into()));
+        assert_eq!(run(&saved, &[], "").env["VICTORY_FRAME_INTERVAL_US"], "1000");
+        set(&mut saved, "frame_rate", Value::String("30".into()));
+        assert!(!run(&saved, &[], "").env.contains_key("VICTORY_FRAME_INTERVAL_US"));
+    }
+
     #[test]
     fn options_and_typed_switches() {
         let mut saved = Map::new();
