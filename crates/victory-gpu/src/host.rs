@@ -10394,7 +10394,22 @@ impl Meter {
             self.caption = Some(CAPTION.encode_utf16().collect());
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // Which build it is, next to the name: the diagnostics build runs
+        // slower on purpose (its checks), and its numbers are not the release's.
+        // VI_CHANNEL=dev at build time (scripts/build-bundle.ps1 -Channel dev, jogar-dev.ps1): a dev build says so.
+        let build = if cfg!(feature = "diagnostics") {
+            " (diagnostics build)"
+        } else if matches!(option_env!("VI_CHANNEL"), Some("dev")) {
+            " (dev build)"
+        } else {
+            " (release build)"
+        };
+        // The engine's version after the numbers, and the day a release built it (VI_BUILD_DATE).
+        let version = match option_env!("VI_BUILD_DATE") {
+            Some(day) if !day.is_empty() => format!("v{} ({day})", env!("CARGO_PKG_VERSION")),
+            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        };
+        let text = format!(" | VIctory{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -10742,6 +10757,11 @@ impl Host {
             if let Some(Some((buffer, footprint))) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            // The frame recorder's frame ends here too (it was told only of presents of one
+            // plane, so a Series S run was never captured): the first plane, the world, is
+            // the picture it keeps.
+            #[cfg(feature = "diagnostics")]
+            crate::replay::record::present(first, D3D12_RESOURCE_STATES(first_state as i32));
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
         }

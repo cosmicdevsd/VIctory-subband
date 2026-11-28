@@ -455,9 +455,13 @@ enum MaskData {
 
 /// What a value holding a lane mask read as a number stops with.
 pub(super) const LANE_MASK: Why = "a lane mask read as data";
+/// What an exchange of a mask or its SCC stops with when a half may skip the block.
+pub(super) const LANE_MASK_EXCHANGE: Why = "a lane mask exchanged where not every lane runs";
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+
+pub(super) const FIRST_LANE_DIVERGENT: Why = "a first-lane read where not every lane runs";
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
@@ -1258,6 +1262,102 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether a pixel program runs its depth and stencil tests before the
+/// shader on the console (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12:
+/// HLSL `[earlydepthstencil]`), so the host is told too (ShaderFlags
+/// ForceEarlyDepthStencil). Without it the host tests after the shader, and
+/// a program that writes unordered views writes them for pixels the depth
+/// test then rejects. The title's glass prepass (`PS_AlphaPrepass`,
+/// `DB_SHADER_CONTROL` 0x1450) keeps the nearest glass depth and its motion
+/// with atomics in a view; `PS_AlphaVelocityDepthResolve` then writes those
+/// into the scene's depth and motion vectors. With late tests the glass
+/// behind the character in the prison cell was written at her head and the
+/// fringe of her hair as well (replay of the cell, 27 Nov), and the passes
+/// after it took those pixels for glass: the pane's distortion and wire mesh
+/// lay over her hair. Not for a program that exports depth, stencil or
+/// coverage (bits 0-2 and 8, or such an output), which cannot test before
+/// it runs. This was ported once (40d2b1b0b) and lost when the tree of
+/// vibr/1126 replaced the old one.
+pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    const EXPORTS: u32 = 0b111 | 1 << 8;
+    let StageIo::Ps { db_shader_control, .. } = io else {
+        return false;
+    };
+    // SV_Depth, SV_Coverage, SV_DepthGreaterEqual, SV_DepthLessEqual,
+    // SV_StencilRef.
+    db_shader_control & DEPTH_BEFORE_SHADER != 0
+        && db_shader_control & EXPORTS == 0
+        && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+}
+
+/// Which pixel programs that may test depth before they run ([`early_depth`])
+/// are told to (`VICTORY_EARLY_DEPTH`). Given to all of them (`Wide`, as
+/// 562dce1dd had it by default) the opening's cutscene came out wrong in the
+/// game (27 Nov: a white top black, a policeman's tattoos pink, darker
+/// scenes, the sea around the boat trembling), so by default only the
+/// programs named in `VICTORY_EARLY_DEPTH_FOR` get it, and with nothing named
+/// none does: the translation is the one from before the flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EarlyDepth {
+    /// `VICTORY_EARLY_DEPTH=0`: none, named or not.
+    Off,
+    /// Unset (the default): the programs named in `VICTORY_EARLY_DEPTH_FOR`
+    /// ([`super::with_early_depth_named`]).
+    Named,
+    /// `=rule`: the named ones and those [`early_depth_rule`] picks.
+    Rule,
+    /// `=1`: every program with the bit (562dce1dd's rule, to compare).
+    Wide,
+}
+
+fn early_depth_mode() -> EarlyDepth {
+    #[cfg(test)]
+    if let Some(mode) = TEST_EARLY_DEPTH.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<EarlyDepth> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_EARLY_DEPTH").as_deref() {
+        Ok("0") => EarlyDepth::Off,
+        Ok("1") => EarlyDepth::Wide,
+        Ok("rule") => EarlyDepth::Rule,
+        _ => EarlyDepth::Named,
+    })
+}
+
+/// Whether the console's early depth is declared for the pixel program being
+/// lowered: [`early_depth`] says it may be, and the mode
+/// ([`early_depth_mode`]) gives it to this one. `writes_uavs`: the program
+/// stores to or does atomics on views.
+fn early_depth_wanted(io: &StageIo, outputs: &[SigElement], writes_uavs: bool) -> bool {
+    let given = match early_depth_mode() {
+        EarlyDepth::Off => false,
+        EarlyDepth::Named => super::EARLY_DEPTH_NAMED.get(),
+        EarlyDepth::Rule => super::EARLY_DEPTH_NAMED.get() || early_depth_rule(io, writes_uavs),
+        EarlyDepth::Wide => true,
+    };
+    given && early_depth(io, outputs)
+}
+
+/// The programs `VICTORY_EARLY_DEPTH=rule` gives early depth to without being
+/// named: those that write views. Where the program neither writes views nor
+/// kills, testing before or after it gives the same picture, so the flag
+/// changes nothing there; where it kills, D3D's early test writes depth and
+/// stencil for the pixels it then kills, which is where the host and the
+/// console may part (not proven either way), and a program that kills and
+/// writes no view needs the flag for nothing. Writing views is the one case
+/// where the late test is visibly wrong: the writes land for pixels the test
+/// then rejects (the glass prepass in the prison cell).
+pub(super) fn early_depth_rule(io: &StageIo, writes_uavs: bool) -> bool {
+    matches!(io, StageIo::Ps { .. }) && writes_uavs
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`early_depth_mode`], for its thread only.
+    pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<EarlyDepth>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -1541,6 +1641,9 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        if early_depth_wanted(&x.native.io, &x.outputs, writes_uavs) {
+            s.flags |= flags::EARLY_DEPTH;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -3300,6 +3403,55 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
+    /// A buffer descriptor selected from the view heap and decoded to a pointer in
+    /// 256-byte units. Masking the high dword and shifting the pair identifies the address
+    /// fields, even when no resource instruction names the view.
+    fn heap_view_address(&mut self, inst: &Inst, site: Site) -> Option<(V, V)> {
+        use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES_OFFSET};
+        let a = self.scalar.get(&site)?;
+        if self.x.native.layout.get(a.param)?.root != RootType::ResourceHeap {
+            return None;
+        }
+        let [(_, lo), (_, hi), ..] = inst.writes.as_slice() else { return None };
+        let instructions = || self.x.p.blocks.iter().flat_map(|b| &b.insts);
+        let masked_high = instructions().filter_map(|i| match &i.fields {
+            Fields::Sop { src, .. }
+                if i.name() == "s_and_b32"
+                    && i.reads.iter().any(|r| r.1 == *hi)
+                    && src.iter().any(|s| matches!(s, Operand::Literal(0xffff))) =>
+            {
+                i.writes.first().map(|w| w.1)
+            }
+            _ => None,
+        });
+        let address = |high| instructions().any(|i| match &i.fields {
+            Fields::Sop { src, .. } if i.name() == "s_lshr_b64" => matches!(src.as_slice(),
+                [Operand::Scalar { code, .. }, Operand::Const(136) | Operand::Literal(8)]
+                    if i.read(Reg::S(*code)) == Some(*lo) && i.read(Reg::S(*code + 1)) == Some(high)),
+            _ => false,
+        });
+        if !masked_high.into_iter().any(address) {
+            return None;
+        }
+
+        let slot = self.heap_index(site, 0, false).ok()?;
+        let limit = super::shader::view_heap_limit();
+        let limit = if limit == 0 { SLOT_STRIDES_COUNT } else { limit.min(SLOT_STRIDES_COUNT) };
+        let c = self.cur;
+        let (limit, zero) = (self.s.m.i32(limit), self.s.m.i32(0));
+        let valid = self.s.m.cmp(c, pred::IULT, slot, limit);
+        let safe = self.s.m.select(c, valid, slot, zero);
+        let shift = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, safe, shift);
+        let base = self.s.m.i32(SLOT_VIEW_ADDRESSES_OFFSET);
+        let byte = self.s.m.bin(c, Bin::Add, byte, base);
+        let h = self.s.root_srv_handle(SLOT_STRIDES);
+        let words = self.raw_dwords(h, byte, 2);
+        let lo = self.s.m.select(c, valid, words[0], zero);
+        let hi = self.s.m.select(c, valid, words[1], zero);
+        Some((lo, hi))
+    }
+
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
@@ -3713,6 +3865,27 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A scalar bitwise mask can be read as data without balloting the result:
+    /// its operands already give the complete dwords, including lanes elsewhere.
+    fn scalar_mask_dword(&mut self, block: usize, lo: Value, word: Value) -> Option<V> {
+        let inst = self.x.p.blocks[block].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == lo))?;
+        let name = inst.name().strip_prefix("s_")?;
+        let op = name.strip_suffix("_b32").or_else(|| name.strip_suffix("_b64"))?;
+        if !matches!(op, "mov" | "not" | "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor") {
+            return None;
+        }
+        let at = if block == self.cur_ir { self.cur } else { self.tail[block]? };
+        let (saved_block, saved_ir) = (self.cur, self.cur_ir);
+        self.cur = at;
+        self.cur_ir = block;
+        let lowered = self.sop(inst, true).is_ok();
+        (self.cur, self.cur_ir) = (saved_block, saved_ir);
+        match self.vals.get(&word) {
+            Some(&Val::I32(x)) if lowered => Some(x),
+            _ => None,
+        }
+    }
+
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -3727,6 +3900,11 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
+            if self.mask_data == MaskData::Console && !self.local
+                && let Some(x) = made.and_then(|b| self.scalar_mask_dword(b, lo, v))
+            {
+                return Ok(x);
+            }
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -3764,7 +3942,7 @@ impl<'a> Lower<'a> {
                     } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
                         // (a group of 32 or fewer has no other half to exchange with)
                         need(b.unwrap_or(0));
-                        return Err("a lane mask exchanged where not every lane runs");
+                        return Err(LANE_MASK_EXCHANGE);
                     }
                     xy = self.exchange_halves(at, xy.0);
                 }
@@ -4515,7 +4693,7 @@ impl<'a> Lower<'a> {
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
             need(made.unwrap_or(0));
-            return Err("a lane mask exchanged where not every lane runs");
+            return Err(LANE_MASK_EXCHANGE);
         }
         let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
         let (lo, hi) = self.exchange_halves(at, some);
@@ -5670,7 +5848,7 @@ impl<'a> Lower<'a> {
             self.memory_fence();
         }
         let r = match &inst.fields {
-            Fields::Sop { .. } => self.sop(inst),
+            Fields::Sop { .. } => self.sop(inst, false),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
@@ -5837,7 +6015,7 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
-    fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
+    fn sop(&mut self, inst: &Inst, scalar_mask: bool) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
@@ -5848,7 +6026,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() || !scalar_mask && self.is_mask(lo) {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -6767,9 +6945,11 @@ impl<'a> Lower<'a> {
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
-            if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
-            {
+            if let Some((lo, hi)) = match count {
+                1 | 2 => self.view_address(site),
+                4 => self.view_address(site).or_else(|| self.heap_view_address(inst, site)),
+                _ => None,
+            } {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     match k {
@@ -9184,7 +9364,7 @@ impl<'a> Lower<'a> {
                             return int(self, mine);
                         }
                         need(self.cur_ir);
-                        return Err("a first-lane read where not every lane runs");
+                        return Err(FIRST_LANE_DIVERGENT);
                     }
                     let c = self.cur;
                     if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {

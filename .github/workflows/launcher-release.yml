@@ -1,0 +1,349 @@
+name: Release
+
+# The launcher and the engine are released apart, each its own download,
+# version and tag (or both in one run, as two releases):
+#   launcher  v<version>          VI-BR-PORT-<version>-windows-x64.zip  VI-BR-Launcher.exe
+#                                 VI-BR-PORT-<version>-linux-x64.zip    the launcher (it starts victory.exe
+#                                                                       through Wine or Proton)
+#                                 latest.json: each launcher bundle's address, size and SHA-256
+#   engine    engine-v<version>   VIctory-<version>-windows-x64.zip     victory.exe (next to the launcher, chosen
+#                                                                       in its settings, or with scripts/play.ps1)
+#
+# By itself: a push to main that changes the launcher (apps/vi-launcher, scripts/launcher)
+# releases the launcher alone, stable: the next version after the last v<version> tag (the
+# workspace's version for the first one), its notes the launcher's commits since that tag.
+# A push that changes nothing of the launcher starts nothing. The launcher and the engine have
+# versions of their own (an engine alone: the next after the last engine-v<version> tag), and
+# each build shows its version and the day it was built in its window's title (VI_BUILD_DATE);
+# the releases are named by both too.
+# By hand: anything (the engine, both, a dev channel, a version and notes of your own).
+#
+# A dev channel run puts dev- before every name and tag and makes pre-releases.
+# With publish off the bundles are only kept as artifacts to look at.
+# With publish on the release(s) are made; a stable launcher release also puts
+# latest.json on GitHub Pages, where the launchers look first. An engine release
+# is never marked latest, so the launchers' fallback (the latest release) stays
+# on a launcher release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/vi-launcher/**"
+      - "scripts/launcher/**"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, without the v (for example 0.2.0); empty: the next one after the last launcher tag"
+        required: false
+        type: string
+      what:
+        description: "What to release: the launcher, the engine, or both (two releases)"
+        required: true
+        type: choice
+        options: [launcher, engine, both]
+        default: launcher
+      channel:
+        description: "stable: plain names and tags, Pages updated. dev: names and tags start with dev-, pre-releases, Pages untouched"
+        required: true
+        type: choice
+        options: [stable, dev]
+        default: stable
+      notes:
+        description: "What changed, written at the top of the release(s); \\n starts a new line. GitHub's list of merged pull requests follows it"
+        required: true
+        type: string
+      publish:
+        description: "Make the release(s) and, for a stable launcher, update GitHub Pages (off: only build, the bundles kept as artifacts)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# One release at a time: two pushes close together release one after the other.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # What this run releases, for a push and by hand alike.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
+      launcher: ${{ steps.plan.outputs.launcher }}
+      engine: ${{ steps.plan.outputs.engine }}
+      publish: ${{ steps.plan.outputs.publish }}
+      prefix: ${{ steps.plan.outputs.prefix }}
+      tag: ${{ steps.plan.outputs.tag }}
+      engine_tag: ${{ steps.plan.outputs.engine_tag }}
+      vi_channel: ${{ steps.plan.outputs.vi_channel }}
+      date: ${{ steps.plan.outputs.date }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          BY_HAND: ${{ github.event_name == 'workflow_dispatch' }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_WHAT: ${{ inputs.what }}
+          IN_CHANNEL: ${{ inputs.channel }}
+          IN_NOTES: ${{ inputs.notes }}
+          IN_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$BY_HAND" = true ]; then
+            what=$IN_WHAT channel=$IN_CHANNEL publish=$IN_PUBLISH version=$IN_VERSION
+          else
+            what=launcher channel=stable publish=true version=
+          fi
+          # Each has its own versions: the last launcher release (stable tags only: v1.2.3), and
+          # for an engine alone the last engine release (engine-v1.2.3).
+          last=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          from=$last
+          [ "$what" = engine ] && from=$(git tag --list 'engine-v[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$version" ]; then
+            if [ -n "$from" ]; then
+              IFS=. read -r major minor patch <<< "${from##*v}"
+              version="$major.$minor.$((${patch%%[-+]*} + 1))"
+            else
+              version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml)
+            fi
+          fi
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || { echo "not a version: $version"; exit 1; }
+          prefix=; [ "$channel" = dev ] && prefix=dev-
+          tag="${prefix}v$version"
+          if [ "$what" != engine ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "the tag $tag is there already"; exit 1
+          fi
+          if [ "$what" != launcher ] && git rev-parse -q --verify "refs/tags/${prefix}engine-v$version" >/dev/null; then
+            echo "the tag ${prefix}engine-v$version is there already"; exit 1
+          fi
+          # The notes: typed by hand (\n a new line), else the launcher's commits since the last release.
+          if [ "$BY_HAND" = true ]; then
+            printf '%s\n' "$IN_NOTES" | sed 's/\\n/\n/g' > notes.md
+          elif [ -n "$last" ]; then
+            { echo "Launcher changes since $last:"; echo;
+              git log --no-merges --format='- %s' "$last..HEAD" -- apps/vi-launcher scripts/launcher; } > notes.md
+          else
+            printf '%s\n' "The first VI-BR-Launcher: it prepares the shaders and starts the game with its presets, no scripts needed, and updates itself." \
+              "" "O primeiro VI-BR-Launcher: prepara os shaders e abre o jogo com os presets, sem script, e se atualiza sozinho." > notes.md
+          fi
+          cat notes.md
+          {
+            echo "version=$version"
+            echo "channel=$channel"
+            echo "launcher=$([ "$what" != engine ] && echo true || echo false)"
+            echo "engine=$([ "$what" != launcher ] && echo true || echo false)"
+            echo "publish=$publish"
+            echo "prefix=$prefix"
+            echo "tag=$tag"
+            echo "engine_tag=${prefix}engine-v$version"
+            echo "vi_channel=$([ "$channel" = dev ] && echo dev || true)"
+            echo "date=$(date -u +%F)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
+  windows:
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      # Read by the builds when they are compiled: a dev build names itself so.
+      VI_CHANNEL: ${{ needs.plan.outputs.vi_channel }}
+      # The day the builds show beside their version.
+      VI_BUILD_DATE: ${{ needs.plan.outputs.date }}
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Version
+        shell: pwsh
+        run: |
+          (Get-Content Cargo.toml -Raw) -replace '(?m)^(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+', "`${1}$env:VERSION" | Set-Content Cargo.toml -NoNewline
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        shell: pwsh
+        run: |
+          $packages = @()
+          if ($env:ENGINE -eq 'true') { $packages += @('-p', 'victory') }
+          if ($env:LAUNCHER -eq 'true') { $packages += @('-p', 'vi-launcher') }
+          cargo build --release @packages
+      - name: Bundles
+        shell: pwsh
+        run: |
+          if ($env:ENGINE -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle -NoLauncher }
+          if ($env:LAUNCHER -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: bundle/*.zip
+          if-no-files-found: error
+
+  linux:
+    needs: plan
+    if: ${{ needs.plan.outputs.launcher == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      VI_CHANNEL: ${{ needs.plan.outputs.vi_channel }}
+      # The day the builds show beside their version.
+      VI_BUILD_DATE: ${{ needs.plan.outputs.date }}
+      PREFIX: ${{ needs.plan.outputs.prefix }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Version
+        run: sed -i "/^\[workspace.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev
+      - name: Build
+        run: cargo build --release -p vi-launcher
+      - name: Bundle
+        run: |
+          out=bundle/linux-x64
+          mkdir -p "$out"
+          cp target/release/VI-BR-Launcher "$out/"
+          cp LICENSE "$out/"
+          (cd "$out" && zip -r "../${PREFIX}VI-BR-PORT-$VERSION-linux-x64.zip" .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: bundle/${{ needs.plan.outputs.prefix }}VI-BR-PORT-${{ needs.plan.outputs.version }}-linux-x64.zip
+          if-no-files-found: error
+
+  manifest:
+    needs: [plan, windows, linux]
+    if: ${{ !cancelled() && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PREFIX: ${{ needs.plan.outputs.prefix }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: bundles
+          pattern: "*-x64"
+          merge-multiple: true
+      - name: latest.json and the sums
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p launcher engine
+          # The launcher's manifest names only the launcher bundles.
+          if [ "$LAUNCHER" = true ]; then
+            base="https://github.com/$REPO/releases/download/$TAG"
+            entries=()
+            entry() {
+              f="bundles/${PREFIX}VI-BR-PORT-$VERSION-$1.zip"
+              [ -f "$f" ] || return 0
+              entries+=("$(printf '"%s":{"url":"%s/%s","sha256":"%s","size":%s}' "$1" "$base" "$(basename "$f")" \
+                "$(sha256sum "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")")")
+            }
+            entry windows-x64
+            entry linux-x64
+            assets=$(IFS=,; echo "${entries[*]}")
+            printf '{"format":1,"version":"%s","published":"%s","notes_url":"https://github.com/%s/releases/tag/%s","assets":{%s}}\n' \
+              "$VERSION" "$(date -u +%F)" "$REPO" "$TAG" "$assets" > launcher/latest.json
+            python3 -m json.tool launcher/latest.json
+            (cd bundles && sha256sum ${PREFIX}VI-BR-PORT-*.zip) > launcher/SHA256SUMS
+            cp bundles/${PREFIX}VI-BR-PORT-*.zip launcher/
+          fi
+          if [ "$ENGINE" = true ]; then
+            (cd bundles && sha256sum ${PREFIX}VIctory-*.zip) > engine/SHA256SUMS
+            cp bundles/${PREFIX}VIctory-*.zip engine/
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            launcher
+            engine
+
+  publish:
+    needs: [plan, manifest]
+    if: ${{ needs.plan.outputs.publish == 'true' && !cancelled() && needs.manifest.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PREFIX: ${{ needs.plan.outputs.prefix }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      ENGINE_TAG: ${{ needs.plan.outputs.engine_tag }}
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      DAY: ${{ needs.plan.outputs.date }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: notes
+          path: .
+      - name: GitHub release(s)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          pre=()
+          if [ "$CHANNEL" = dev ]; then pre=(--prerelease); fi
+          if [ "$LAUNCHER" = true ]; then
+            gh release create "$TAG" --repo "$REPO" --target "${{ github.sha }}" \
+              --title "VI-BR-PORT launcher ${PREFIX}$VERSION ($DAY)" --notes-file notes.md --generate-notes "${pre[@]}" \
+              out/launcher/*.zip out/launcher/latest.json out/launcher/SHA256SUMS
+          fi
+          if [ "$ENGINE" = true ]; then
+            gh release create "$ENGINE_TAG" --repo "$REPO" --target "${{ github.sha }}" --latest=false \
+              --title "VIctory engine ${PREFIX}$VERSION ($DAY)" --notes-file notes.md --generate-notes "${pre[@]}" \
+              out/engine/*.zip out/engine/SHA256SUMS
+          fi
+
+  # Pages tells the launchers about a stable launcher release.
+  pages:
+    needs: [plan, publish]
+    if: ${{ needs.plan.outputs.publish == 'true' && needs.plan.outputs.launcher == 'true' && needs.plan.outputs.channel == 'stable' && !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: files
+      - run: mkdir -p site && cp files/launcher/latest.json site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4

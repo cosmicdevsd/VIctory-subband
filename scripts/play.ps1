@@ -11,6 +11,8 @@
 #               flight (the pause menu ran out of card memory at 1080p). Warm the pipelines first.
 # -LowRam       for 16 GB PCs: smaller windows of title memory, no breadcrumbs (untested)
 # -InPlace      the card reads title memory in place, no PC copies (untested; try with -LowRam)
+# -MouseKeyboard  mouse and keyboard drive the pad (WASD, the mouse for the camera); the keys are in
+#               %LOCALAPPDATA%\victory\bindings.ini, copied from the repository's bindings.ini the first time
 # -More         other settings, or other values for these: -More @{VICTORY_THIN='0'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -20,6 +22,7 @@ param(
     [switch]$LowVram,
     [switch]$LowRam,
     [switch]$InPlace,
+    [switch]$MouseKeyboard,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [hashtable]$More = @{}
@@ -39,6 +42,15 @@ $settings = @{
     # room is dark; outdoors the game's own light with a floor.
     VICTORY_AMBIENT = 'constant:0.1:0.5'; VICTORY_AMBIENT_OUTSIDE = '1:0.16'
     VICTORY_AMBIENT_KEY = '0.2:8:room:air:geo'; VICTORY_AMBIENT_AIR = '0.8'
+    # Day and night outdoors: no whitish water by day.
+    VICTORY_AMBIENT_DAY = '0.5:2'; VICTORY_AMBIENT_CONTRAST = '4:8'; VICTORY_AMBIENT_CUT = '3'
+    VICTORY_AMBIENT_AIR_SOFT = '1'; VICTORY_AMBIENT_EDGE = '4'
+    # Programs that need the paired 64-lane form; the last, the sky's CS_SortRayTiles, takes the
+    # light blocks off the clouds and the rectangle off the sky by the bridge. Translation switch.
+    VICTORY_WAVE_PAIRED_FOR = '5dc3b25986622949,6f225b641c5b0708,1aa247ed3653b616,a1bf269d5b19f025'
+    # The glass of the cell window's prepass tests depth first, so it no longer draws over Lucia's
+    # hair and shoulder. Translation switch.
+    VICTORY_EARLY_DEPTH_FOR = 'd16aa6328e7f5025'
 }
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
@@ -72,15 +84,25 @@ if ($InPlace) {
     # 16 GB, untested). The probe says in the log whether the driver takes it.
     $settings.VICTORY_INPLACE_PROBE = '1'; $settings.VICTORY_INPLACE = '1'
 }
+if ($MouseKeyboard) {
+    # The player's own copy of the key bindings, made from the repository's the first time.
+    $bindings = Join-Path $env:LOCALAPPDATA 'victory\bindings.ini'
+    if (-not (Test-Path -LiteralPath $bindings)) {
+        New-Item -ItemType Directory -Force (Split-Path $bindings) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\bindings.ini') $bindings
+    }
+    $settings.VICTORY_MNK_BINDINGS = $bindings
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
-if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
+# (Paths are taken as they are written: a folder named "Title [dump]" is not a wildcard.)
+if (-not (Test-Path -LiteralPath $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'
 Get-ChildItem Env:VICTORY_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
-$Exe = (Resolve-Path $Exe).Path
-Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
+$Exe = (Resolve-Path -LiteralPath $Exe).Path
+Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try { & $victory run $Exe --console $Console --execute } finally { Pop-Location }
