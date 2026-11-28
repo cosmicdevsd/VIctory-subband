@@ -85,11 +85,15 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_PAIRED",
             "VICTORY_WAVE_PAIRED_FOR",
             "VICTORY_WAVE_PAIRED_MASKS",
+            "VICTORY_WAVE_PAIRED_EVEN",
             "VICTORY_WAVE_EARLY_OUTS",
             "VICTORY_WAVE_SELECTIVE_SKIPS",
             "VICTORY_WAVE_EARLY_OUTS_EXCHANGE",
             "VICTORY_WAVE_ATOMICS",
             "VICTORY_F16_NEAREST",
+            "VICTORY_SDWA_SEXT",
+            "VICTORY_CODE_TABLE_TRIM",
+            "VICTORY_WAVE_ENTRY_SKIPS",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
@@ -108,6 +112,10 @@ fn build() -> [u8; 32] {
             "VICTORY_NULL_FILL_VALUE",
             // Whether the ray-tracing node test always misses.
             "VICTORY_RT_MISS",
+            // The order of `v_div_fixup_f32`'s special cases.
+            "VICTORY_DIV_FIXUP_ZERO_FIRST",
+            // How a wave64 program in two host waves numbers its lanes.
+            "VICTORY_HALVES_LANE",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }

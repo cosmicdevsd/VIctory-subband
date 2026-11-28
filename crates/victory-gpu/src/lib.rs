@@ -86,6 +86,8 @@ mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
+pub mod stall;
+#[cfg(windows)]
 mod tiles;
 pub mod signature;
 mod switch;
@@ -95,6 +97,8 @@ mod ab;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+#[cfg(windows)]
+mod twin;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
@@ -108,6 +112,7 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+mod water;
 
 #[cfg(windows)]
 pub use host::on_failure;
@@ -131,6 +136,6 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    stream_written, title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

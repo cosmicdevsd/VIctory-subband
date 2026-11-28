@@ -244,6 +244,12 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
+        // They have run: their descriptor tables' slots are free again, as
+        // in `submit_cut` (which does this after the same call, for the
+        // same reason: the lists are not detached here, so nothing else
+        // gives their fresh tables' dynamic slots back before the title
+        // resets them).
+        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1207,8 +1213,9 @@ const PAGE: u64 = 64 << 10;
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// one constant page or of unmapped pages). Done at once, at the call
+/// (with the line of `VICTORY_THIN` on, earlier submissions may not have
+/// been prepared yet: [`in_order`]).
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1219,6 +1226,8 @@ extern "system" fn copy_page_mappings(
 ) -> HRESULT {
     #[cfg(windows)]
     let _timed = crate::titletime::begin(crate::titletime::Kind::Queue);
+    #[cfg(windows)]
+    let _stall = crate::stall::Mapping::begin();
     let Some(map) = crate::resource::page_mapper() else {
         return E_INVALIDARG;
     };
@@ -1231,7 +1240,8 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
-    let many = crate::resource::many_page_mapper();
+    // Gathered first: each page is checked against the title's CPU view of
+    // its heap before it is mapped (`crate::twin`).
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
     // By the page, what the batch maps (`crate::truth`; only with
     // `VICTORY_TEX_TRUTH` or `VICTORY_CLAMP_RESIDENT`, both off).
@@ -1239,12 +1249,9 @@ extern "system" fn copy_page_mappings(
     let truth = crate::truth::wanted();
     #[cfg(windows)]
     let mut pages: Vec<crate::truth::Mapping> = Vec::new();
-    let mut map = |to: u64, from: u64, len: u64| match many {
-        Some(_) => {
-            gathered.push((to, from, len));
-            true
-        }
-        None => map(to, from, len),
+    let mut gather = |to: u64, from: u64, len: u64| {
+        gathered.push((to, from, len));
+        true
     };
     for b in batches.into_iter().flatten() {
         if b.ranges.is_null() {
@@ -1270,18 +1277,25 @@ extern "system" fn copy_page_mappings(
                 }
             }
             ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
+                0 if inside(r.count) => gather(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| gather(at + k * PAGE, source, PAGE)),
+                2 => gather(at, 0, len),
                 3 => true,
                 _ => false,
             };
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
+    #[cfg(windows)]
+    let gathered = crate::twin::before(gathered);
+    #[cfg(windows)]
+    in_order();
+    match crate::resource::many_page_mapper() {
+        Some(many) => ok &= many(&gathered),
+        None => ok &= gathered.iter().fold(true, |ok, &(to, from, len)| map(to, from, len) && ok),
     }
+    #[cfg(windows)]
+    crate::twin::mapped(crate::twin::calls(), &gathered);
     #[cfg(windows)]
     if truth {
         crate::truth::batch(pool, pool_pages, &pages);
@@ -1291,6 +1305,30 @@ extern "system" fn copy_page_mappings(
         ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
     }
     S_OK
+}
+
+/// Whether a page-mapping batch first waits for what the title gave its
+/// queues before it (`VICTORY_MAP_IN_ORDER=1`; off by default: mapped at
+/// once, as before). On the console the batch is a queue operation, done
+/// after the work submitted before it. Here that work may not have been
+/// prepared yet when the call comes (the line of `VICTORY_THIN` /
+/// `VICTORY_ASYNC_SUBMIT` holds up to two frames of it), and what was sent
+/// without a wait lands in title memory later: both then read and write the
+/// heap through the new mapping. With the switch the line is drained and
+/// the flights in the air are settled before the mapping is made (a wait of
+/// the title's thread at each call; what stands at an unmet wait is still
+/// passed).
+#[cfg(windows)]
+fn in_order() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MAP_IN_ORDER").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let _waiting = crate::timeline::span("a page mapping waits for the work before it");
+    before_sync();
+    crate::host::settle_for_fence();
+    crate::twin::ordered(began.elapsed().as_micros() as u64);
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {

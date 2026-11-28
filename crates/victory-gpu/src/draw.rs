@@ -756,6 +756,11 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+/// Looks of the pass over textures picked by index at a slot whose host
+/// copy found no place in a block while the card had no room for a new one
+/// (`crate::pool::gate`): the slot stayed due. Since the start, and since
+/// the last line of the log.
+pub(crate) static HEAP_TEXTURES_NO_PLACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -814,8 +819,9 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
-/// uploaded in part, and the frames the oldest due one has waited.
-pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// uploaded in part, the frames the oldest due one has waited, and the
+/// frames the oldest waiting for its memory has waited.
+pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: looks at a slot uploaded in part that found no more of
 /// its memory mapped; uploads of textures not all mapped; and of those,
 /// the ones whose first page was not there (asked by the first page alone,
@@ -872,6 +878,68 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         return Some(gpu);
     }
     list.fill_scratch(address as *const u8, len)
+}
+
+/// Constant views of descriptor tables since the last frame line, while
+/// [`direct_constants`] is on: bound on the title memory's host copy
+/// ([`direct_constant`]), and filled into upload memory at submission.
+static CONSTANT_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a table's constant view is bound on the host copy of the title
+/// memory it names, as a root constant view is ([`root_view`]), instead of
+/// filled into upload memory at submission (`VICTORY_DIRECT_CONSTANTS=1`;
+/// off unless set). A fill reads title memory on the CPU when the list is
+/// submitted; where a flight's shaders write those bytes the submission
+/// settles for it first (`host::blocked_by`, "a fill of upload memory"),
+/// unless the card does the fill (`VICTORY_CARD_STEPS`). On the copy the
+/// view reads, when the draw runs and in the queue's order, the title's
+/// bytes (the range is refreshed before the list runs) and what shaders
+/// queued before it wrote.
+fn direct_constants() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_CONSTANTS").is_some_and(|v| v == "1"))
+}
+
+/// The buffer and host GPU address a table's constant view of `size` bytes
+/// at title address `address` reads on the title memory's host copy, its
+/// range refreshed before the list runs; `None`: it is filled, as before
+/// ([`direct_constants`] off, no host copy of it, a place in the copy not
+/// on 256 bytes (the console asks 16), or a rounded size past the copy's
+/// end).
+fn direct_constant(list: &HostList, address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
+    if !direct_constants() {
+        return None;
+    }
+    let direct = (|| {
+        if size == 0 || size > 1 << 16 {
+            return None;
+        }
+        let shadow = crate::shadow::find(address, u64::from(size))?;
+        let gpu = shadow.gpu(address);
+        let rounded = u64::from(size.next_multiple_of(256));
+        if !gpu.is_multiple_of(256) || shadow.left(address) < rounded {
+            return None;
+        }
+        shadow.refresh(list, address, rounded);
+        #[cfg(feature = "diagnostics")]
+        crate::book::root(gpu, rounded);
+        Some((shadow.buffer.clone(), gpu))
+    })();
+    CONSTANT_VIEWS[usize::from(direct.is_none())].fetch_add(1, Ordering::Relaxed);
+    direct
+}
+
+/// The frame line's table constant views, while [`direct_constants`] is
+/// on: bound on the host copy, filled.
+pub(crate) fn constant_views_line(frames: f64) {
+    if !direct_constants() {
+        return;
+    }
+    let [direct, filled] = [0, 1].map(|i| CONSTANT_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "table constant views per frame (VICTORY_DIRECT_CONSTANTS): {direct:.0} bound on the host copy of title memory, \
+         {filled:.0} filled into upload memory at submission"
+    );
 }
 
 macro_rules! once {
@@ -2806,6 +2874,32 @@ impl State {
                     );
                 }
             }
+            // The card has no room for a new block of textures
+            // (`crate::pool::gate`, `VICTORY_POOL_GATE=1`): the host copy this
+            // slot wants is made first, before anything of the slot changes.
+            // If no block there is has a place for it, it is not made and
+            // the slot waits as one whose memory is not there yet does: it
+            // shows what it showed, and is looked at again after 1, 2, 4, ...
+            // frames, at most about four seconds. (A bake cannot wait, nor a
+            // texture draws read through a table now: those get their block.
+            // Nor does a texture wait longer than `VICTORY_POOL_WAIT_MS`,
+            // 3000 by default, from the first time it was turned down: then
+            // it gets its block too, `crate::pool::wait_bound`.)
+            if room && !baking && !source && crate::pool::full() {
+                let view = heap.handle(index).and_then(crate::descriptor::view);
+                let wanted = view.as_ref().and_then(crate::descriptor::host::placed_texture).or(view);
+                if let Some(View::Shader(wanted, _)) = wanted
+                    && crate::resource::title_fills(wanted as This)
+                    && !crate::texture::is_staged(wanted as This)
+                    && let (None, true) = crate::pool::waiting(|| crate::resource::host_resource(wanted as This))
+                {
+                    for count in &HEAP_TEXTURES_NO_PLACE {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    host.texture_slot_later(index, write, frame, most);
+                    continue;
+                }
+            }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -2868,7 +2962,12 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            // A texture the bake ahead samples is uploaded in this list
+            // whatever its host copy holds now (`VICTORY_BAKE_FRESH=1`,
+            // `crate::bake::fresh_on`): the upload takes its memory as the
+            // list's submission finds it.
+            let fresh = source && crate::bake::fresh_on();
+            let same = !tabled && !fresh && crate::texture::unchanged(resource, first);
             if same {
                 outcome!("same");
                 if source {
@@ -2921,12 +3020,14 @@ impl State {
                 // (What was found mapped of it a moment ago is not asked
                 // again, unless the host copy may need more.)
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
+                crate::texture::FRESH.set(fresh);
                 let asked = std::time::Instant::now();
                 readable(list, sampled.kind, view);
                 if on_its_way {
                     tally.on_their_way += 1;
                     tally.waited_us += asked.elapsed().as_micros() as u64;
                 }
+                crate::texture::FRESH.set(false);
                 crate::texture::PICKING.set(None);
             }
             if shows_other && let Some(handle) = heap.handle(index) {
@@ -4113,6 +4214,13 @@ impl State {
                 let used = entries().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        // On the host copy of the title memory, read when
+                        // the draw runs, in the queue's order
+                        // (`VICTORY_DIRECT_CONSTANTS=1`).
+                        if let Some((buffer, gpu)) = direct_constant(list, address, size) {
+                            host.constant_at(index, &buffer, gpu, size, true);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4995,9 +5103,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
-            // the host (title memory does not have them).
+            // the host (title memory does not have them). That texture is
+            // held until the copy is recorded: the title may let go of it
+            // meanwhile.
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

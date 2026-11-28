@@ -1362,11 +1362,97 @@ thread_local! {
     pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<EarlyDepth>> = const { std::cell::Cell::new(None) };
 }
 
+/// `VICTORY_SDWA_SEXT=0`: a 16-bit result written by SDWA to WORD_0 with
+/// dst_unused = sext is padded with zero above it, as before, instead of
+/// sign-extended as the console does ([`Lower::write_half`]). On by default.
+fn sdwa_sext_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SDWA_SEXT").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_CODE_TABLE_TRIM=1`: a program's constant table ([`Lower::code_dword`]) starts
+/// where its instructions end ([`code_table_start`]) instead of at the lowest offset any
+/// load names, which is the code's start for a load at a computed offset: the table was
+/// then the whole program. Off by default: untried in a game run.
+fn code_table_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_TRIM").is_some_and(|v| v == "1"))
+}
+
+/// Where a program's constant table starts in its code: where its instructions end,
+/// unless a load at a fixed offset reads below that (then at `lowest`, the lowest offset
+/// any load or descriptor names). The program's constants follow its instructions, and a
+/// load at a computed offset reads them, not instruction bytes.
+fn code_table_start(
+    p: &crate::ir::Program,
+    addresses: &[&crate::resource::Address],
+    lowest: u32,
+) -> u32 {
+    let code_end = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|i| i.machine.offset + 4 * i.machine.words.len())
+        .max()
+        .unwrap_or(0) as u32;
+    let fixed_below = addresses
+        .iter()
+        .any(|a| a.dynamic.is_none() && a.offset < code_end);
+    if fixed_below {
+        lowest
+    } else {
+        lowest.max(code_end & !3)
+    }
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+}
+
+/// Whether `v_div_fixup_f32` takes a zero or infinite operand before a NaN
+/// quotient, in the console's order: numerator NaN, denominator NaN, 0/0 and
+/// inf/inf, then x/0 and inf/y (a signed infinity), then x/inf and 0/y (a
+/// signed zero), and only then a NaN quotient (a signed infinity).
+/// `VICTORY_DIV_FIXUP_ZERO_FIRST=1`; off by default, where a NaN quotient
+/// comes before x/inf and 0/y, which then give a signed infinity (as before).
+/// Part of the translation: the shader cache keys on it.
+fn div_fixup_zero_first() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIV_FIXUP_ZERO_FIRST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIV_FIXUP_ZERO_FIRST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`div_fixup_zero_first`], for its thread only.
+    pub(super) static TEST_DIV_FIXUP_ZERO_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a console wave of 64 run as two host waves of 32 in the halves form numbers its
+/// lanes by console lane where a lane asks which it is: a 64-bit mask read as a number (a
+/// select on an SGPR pair, a constant mask) gives each lane its own bit, lanes 32-63 the high
+/// dword's (`VICTORY_HALVES_LANE=1`). Off by default: the host lane, 0-31 in both host waves,
+/// as before, so the second host wave took the low dword's bits. Part of the translation: the
+/// shader cache keys on it.
+fn halves_console_lane() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HALVES_LANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HALVES_LANE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`halves_console_lane`], for its thread only.
+    pub(super) static TEST_HALVES_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -2057,22 +2143,30 @@ impl<'a> Lower<'a> {
         let (g, base, len) = match self.code_table {
             Some(t) => t,
             None => {
-                let first = self
+                let addresses: Vec<&crate::resource::Address> = self
                     .x
                     .res
                     .scalar
                     .iter()
-                    .map(|s| s.1)
+                    .map(|s| &s.1)
                     .chain(self.x.res.descriptors.iter().flat_map(|d| {
                         d.source.leaves().into_iter().filter_map(|l| match l {
-                            Source::Built { address, .. } => Some(*address),
+                            Source::Built { address, .. } => Some(address),
                             _ => None,
                         })
                     }))
                     .filter(|a| a.param == CODE)
+                    .collect();
+                let lowest = addresses
+                    .iter()
                     .map(|a| a.offset & !3)
                     .min()
                     .ok_or("a code table")?;
+                let first = if code_table_trim_on() {
+                    code_table_start(self.x.p, &addresses, lowest)
+                } else {
+                    lowest
+                };
                 let code = &self.x.native.code;
                 let words: Vec<u32> = code
                     .get(first as usize..)
@@ -4531,9 +4625,10 @@ impl<'a> Lower<'a> {
     }
 
     /// This thread's console lane (0..63): its relabelled thread index (`thread_id`), whose host
-    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane.
+    /// wave holds a 32-aligned run of console lanes. Without `exchange`: the host lane, also in
+    /// the halves form unless [`halves_console_lane`].
     fn console_lane(&mut self) -> V {
-        if self.exchange.is_none() {
+        if self.exchange.is_none() && !self.halves_by_console_lane() {
             return self.lane_index();
         }
         if let Some(v) = self.clane {
@@ -4547,6 +4642,13 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         self.clane = Some(cl);
         cl
+    }
+
+    /// Whether this program is in the halves form (a console wave of 64 run as two host waves of
+    /// 32, numbered through `console_thread`) and its lanes are numbered by console lane for
+    /// [`Self::console_lane`] and [`Self::lane_bit`] ([`halves_console_lane`]).
+    fn halves_by_console_lane(&self) -> bool {
+        self.halves.is_some() && halves_console_lane()
     }
 
     /// A group barrier with an LDS fence in `block`.
@@ -4771,7 +4873,7 @@ impl<'a> Lower<'a> {
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
         self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() {
+        let lane = if self.exchange.is_some() || self.halves_by_console_lane() {
             self.console_lane()
         } else {
             self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
@@ -6759,7 +6861,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
+            if count > 1 && Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -8832,7 +8934,14 @@ impl<'a> Lower<'a> {
                 let both_inf = self.s.m.bin(c, Bin::And, n_inf, d_inf);
                 let both_zero = self.s.m.bin(c, Bin::And, n_zero, d_zero);
                 let invalid = self.s.m.bin(c, Bin::Or, both_inf, both_zero);
-                let make_inf = {
+                // The console resolves a zero or infinite operand before a
+                // quotient that is NaN: x/inf and 0/y are a signed zero
+                // whatever the quotient ([`div_fixup_zero_first`]). Without
+                // the switch, a NaN quotient makes a signed infinity first.
+                let zero_first = div_fixup_zero_first();
+                let make_inf = if zero_first {
+                    self.s.m.bin(c, Bin::Or, n_inf, d_zero)
+                } else {
                     let t = self.s.m.bin(c, Bin::Or, n_inf, d_zero);
                     self.s.m.bin(c, Bin::Or, t, q_nan)
                 };
@@ -8841,7 +8950,12 @@ impl<'a> Lower<'a> {
                 let signed_inf = self.s.m.bin(c, Bin::Or, sign, kinf);
                 let n_qnan = self.s.m.bin(c, Bin::Or, ni, kqnan_bit);
                 let d_qnan = self.s.m.bin(c, Bin::Or, di, kqnan_bit);
-                let r = self.s.m.select(c, make_zero, sign, signed_q);
+                let r = if zero_first {
+                    let r = self.s.m.select(c, q_nan, signed_inf, signed_q);
+                    self.s.m.select(c, make_zero, sign, r)
+                } else {
+                    self.s.m.select(c, make_zero, sign, signed_q)
+                };
                 let r = self.s.m.select(c, make_inf, signed_inf, r);
                 let r = self.s.m.select(c, invalid, kneg_qnan, r);
                 let r = self.s.m.select(c, d_nan, d_qnan, r);
@@ -9743,15 +9857,25 @@ impl<'a> Lower<'a> {
             return Err("a 16-bit result outside a VGPR");
         };
         let mut high = v.opsel >> 3 & 1 != 0;
-        // SDWA: the word written, the other one kept (preserve) or zero
-        // (pad; a sign extension above the high word adds nothing).
+        // SDWA: the word written, the other one kept (preserve), bit 15
+        // copied upward (sext with WORD_0), or zero (pad; a sign extension
+        // above the high word or of a whole dword adds nothing). The
+        // reserved dst_unused 3 is refused. [`sdwa_sext_on`] off: sext
+        // padded with zero as before, and 3 taken as pad.
         let mut keep = true;
+        let mut sext = false;
         if let Some(sd) = v.sdwa {
             match (sd.dst_sel, sd.dst_unused) {
                 (4, 2) => {}
                 (5, 2) => high = true,
-                (4 | 6, _) => keep = false,
-                (5, _) => (high, keep) = (true, false),
+                _ if !sdwa_sext_on() => match sd.dst_sel {
+                    4 | 6 => keep = false,
+                    5 => (high, keep) = (true, false),
+                    _ => return Err("an SDWA destination of a 16-bit operation"),
+                },
+                (4, 1) => (keep, sext) = (false, true),
+                (4, 0) | (6, 0..=2) => keep = false,
+                (5, 0 | 1) => (high, keep) = (true, false),
                 _ => return Err("an SDWA destination of a 16-bit operation"),
             }
         }
@@ -9762,7 +9886,10 @@ impl<'a> Lower<'a> {
         };
         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
         let x = self.s.m.bin(c, Bin::And, x, low);
-        let r = if high {
+        let r = if sext {
+            let t = self.s.m.bin(c, Bin::Shl, x, k16);
+            self.s.m.bin(c, Bin::AShr, t, k16)
+        } else if high {
             let o = self.s.m.bin(c, Bin::And, old, low);
             let x = self.s.m.bin(c, Bin::Shl, x, k16);
             self.s.m.bin(c, Bin::Or, o, x)
@@ -13401,13 +13528,37 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
+    use super::{Lowered, Numeric, Parts, buffer_format, code_table_start, half_shift, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// The constant table starts after the instructions, unless a load at a
+    /// fixed offset reads inside them.
+    #[test]
+    fn the_code_table_starts_after_the_instructions() {
+        // s_nop 0 and s_endpgm (8 bytes), then 1,000 dwords of constants.
+        let mut words = vec![0xBF80_0000, S_ENDPGM];
+        words.extend(0..1000u32);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 256).unwrap();
+        let at = |offset: u32, dynamic: bool| resource::Address {
+            param: resource::CODE,
+            offset,
+            dynamic: dynamic.then_some(ir::Value(0)),
+        };
+        let (computed, past, inside) = (at(0, true), at(12, false), at(4, false));
+        // A computed offset from the code's start: the constants only.
+        assert_eq!(code_table_start(&p, &[&computed], 0), 8);
+        assert_eq!(code_table_start(&p, &[&computed, &past], 0), 8);
+        // A fixed offset inside the instructions keeps the lowest offset.
+        assert_eq!(code_table_start(&p, &[&computed, &inside], 0), 0);
+        // Fixed offsets past the instructions only: the lowest of them.
+        assert_eq!(code_table_start(&p, &[&past], 12), 12);
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {

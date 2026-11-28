@@ -180,6 +180,31 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     }
 }
 
+/// [`vram_keep`] by the texture queue's own line (`line`) instead of fixed
+/// shares of the budget: none go while `used` is 2 % of the budget or more
+/// under the line, then enough to come down to 5 % under it, sooner from 5 %
+/// over it. With the texture queue's line at 90 % of the budget (its
+/// default) it is [`vram_keep`]. Used with `VICTORY_POOL_GATE=1`
+/// (`crate::resource::blocks_full`), whose reserve in the texture blocks is
+/// set by these steps whatever the line.
+pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const IDLE_MS: u64 = 5_000;
+    const SHORT_MS: u64 = 1_500;
+    if budget == 0 {
+        return (IDLE_MS, u64::MAX);
+    }
+    let step = budget / 100;
+    let aim = line.saturating_sub(5 * step);
+    if used < line.saturating_sub(2 * step) {
+        (KEPT_MS, u64::MAX)
+    } else if used < line + 5 * step {
+        (IDLE_MS, used.saturating_sub(aim))
+    } else {
+        (SHORT_MS, used.saturating_sub(aim))
+    }
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -2305,6 +2330,9 @@ struct CardWork {
     /// With [`heat_on`]: the fence signalled behind each cover (a compare of
     /// owed pieces, [`heat`]) and the last value given.
     cover: Option<(ID3D12Fence, u64)>,
+    /// With `VICTORY_CARD_HASH_TABLE` or `VICTORY_CARD_COMPARE_TABLE`: what
+    /// a list's passes as one dispatch take ([`table`]), if it could be made.
+    table: Option<table::Table>,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
@@ -2420,9 +2448,10 @@ pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) -> u64 {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
+    let mut dispatches = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
         let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
@@ -2432,7 +2461,57 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
             list.Dispatch(n, 1, 1);
         }
         done += n;
+        dispatches += 1;
     }
+    dispatches
+}
+
+/// Records `passes` into an open list: those `prepared` took as one dispatch
+/// over a table ([`table`]), the others (all without it) a pass each, with
+/// the compare's own root signature set for them. Gives the dispatches
+/// recorded; `lists` is the [`table::STATS`] counter of lists that went as
+/// one.
+///
+/// # Safety
+/// An open list of ours; live buffers, whose pieces the passes name, until
+/// it has run.
+unsafe fn card_passes(
+    work: &CardWork,
+    list: &ID3D12GraphicsCommandList,
+    passes: &[table::Pass],
+    prepared: Option<&(table::Prepared, Vec<usize>)>,
+    lists: usize,
+) -> u64 {
+    // SAFETY: a live buffer of ours.
+    let differs = unsafe { work.differs.0.GetGPUVirtualAddress() };
+    let mut dispatches = 0;
+    let all: Vec<usize>;
+    let left = match (prepared, work.table.as_ref()) {
+        (Some((prepared, left)), Some(t)) => {
+            // SAFETY: the caller's.
+            dispatches += unsafe { t.record(list, prepared, differs) };
+            table::STATS[lists].fetch_add(1, Ordering::Relaxed);
+            left
+        }
+        _ => {
+            all = (0..passes.len()).collect();
+            &all
+        }
+    };
+    // SAFETY: the caller's.
+    unsafe {
+        if !left.is_empty() {
+            list.SetComputeRootSignature(&work.root);
+            list.SetPipelineState(&work.pso);
+            list.SetComputeRootUnorderedAccessView(3, differs);
+        }
+        for p in left.iter().map(|&i| &passes[i]) {
+            list.SetComputeRootShaderResourceView(1, p.buffer.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, p.before.GetGPUVirtualAddress());
+            dispatches += card_pass(list, &p.span, p.size, p.at, p.mode);
+        }
+    }
+    dispatches
 }
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
@@ -2452,8 +2531,11 @@ fn rehash_runs() -> bool {
 
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
-/// hashed, and compare passes after the lists.
-static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// hashed, and compare passes after the lists; then the dispatches the card
+/// was given for the hash passes and for the compares (one or more a pass,
+/// or a list's passes in one with [`table`]), and the dispatches scattering
+/// the sends' words ([`send`]).
+static CARD_PASSES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Whether our lists for copies in the card's memory are timed on the card
 /// (`VICTORY_CARD_PASS_TIME=0` leaves it out; on by default): two
@@ -4546,6 +4628,9 @@ mod panel;
 mod place;
 mod send;
 mod send_thread;
+mod table;
+#[cfg(test)]
+pub(crate) use table::{CARD_COMPARE_TABLE, entry as card_table_entry};
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -5079,6 +5164,15 @@ impl Host {
                     true => Some((self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, 0)),
                     false => None,
                 },
+                table: (table::hash_on() || table::compare_on())
+                    .then(|| match table::Table::make(self) {
+                        Ok(table) => Some(table),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "no table for our passes over copies in the card's memory: a dispatch a pass, as before");
+                            None
+                        }
+                    })
+                    .flatten(),
             })
         }
     }
@@ -5333,6 +5427,30 @@ impl Host {
                 fail(format_args!("no host list to compare pieces of host copies in the card's memory ahead of their sends"));
             };
             let (allocator, list) = &pre;
+            // (`table::compare_on`: the passes in one dispatch.)
+            let befores: Vec<(&CardRange, ID3D12Resource, u32)> = ahead
+                .iter()
+                .filter(|r| r.compared)
+                .filter_map(|r| match (r.shadow.card_sides(), r.shadow.card_hash_size()) {
+                    (Some((_, Some(before), _)), size) => Some((r, before, size as u32)),
+                    _ => None,
+                })
+                .collect();
+            let passes: Vec<table::Pass> = befores
+                .iter()
+                .map(|(r, before, size)| table::Pass {
+                    buffer: &r.shadow.buffer,
+                    before,
+                    size: *size,
+                    span: r.span,
+                    at: r.at,
+                    mode: 2,
+                })
+                .collect();
+            let prepared = match work.table.as_mut() {
+                Some(t) if table::compare_on() && !passes.is_empty() => t.prepare(&self.device, &passes),
+                _ => None,
+            };
             // SAFETY: the list's last run finished (it came back with its
             // plan, done when its submission or landing has run); live
             // buffers (the ranges hold the copies); the compare's own root
@@ -5341,18 +5459,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in ahead.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        card_pass(list, &r.span, size as u32, r.at, 2);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
+                    CARD_PASSES[2].fetch_add(passes.len() as u64, Ordering::Relaxed);
+                    let n = card_passes(work, list, &passes, prepared.as_ref(), table::stat::COMPARE_LISTS);
+                    CARD_PASSES[4].fetch_add(n, Ordering::Relaxed);
                     list.Close()?;
                     // Behind what the thread that sends has (`VICTORY_SEND_THREAD`).
                     send_thread::wait_idle();
@@ -5385,6 +5494,50 @@ impl Host {
             // (`card_pass_split`: two pairs more, the sends and the passes.)
             let parts = stamp.and(card_pass_split().then(|| work.stamps.as_mut().map(|s| (s.take(), s.take()))).flatten());
             split = parts;
+            // The hash passes behind the sends, per copy with hashes.
+            let befores: Vec<(&Arc<crate::shadow::Shadow>, ID3D12Resource, u32, Vec<crate::shadow::CardSpan>)> = dirty
+                .iter()
+                .filter_map(|(shadow, ranges)| {
+                    let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                        return None;
+                    };
+                    // No twin (it cost the card the copy's size again, 399
+                    // MB in run 75): `before` holds a 128-bit hash of each 64
+                    // KiB piece. The pieces just sent up are hashed again,
+                    // all of them the first time; the compare after the lists
+                    // hashes the declared pieces and flags those whose hash
+                    // is another.
+                    let joins = rehash_runs() || own.is_some();
+                    let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                        vec![shadow.card_run(0, usize::MAX)]
+                    } else {
+                        // (In order: the next of the same piece, of the
+                        // tens of thousands there are, says nothing.)
+                        let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                        for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                            match runs.last_mut() {
+                                Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                _ => runs.push(run),
+                            }
+                        }
+                        runs
+                    };
+                    // The same pieces in fewer passes (`rehash_runs`).
+                    let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                    Some((shadow, before, size as u32, runs))
+                })
+                .collect();
+            let hash_passes: Vec<table::Pass> = befores
+                .iter()
+                .flat_map(|(shadow, before, size, runs)| {
+                    runs.iter().map(move |run| table::Pass { buffer: &shadow.buffer, before, size: *size, span: *run, at: 0, mode: 0 })
+                })
+                .collect();
+            // (`table::hash_on`: the passes in one dispatch.)
+            let hash_table = match work.table.as_mut() {
+                Some(t) if table::hash_on() && !hash_passes.is_empty() => t.prepare(&self.device, &hash_passes),
+                _ => None,
+            };
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
@@ -5455,44 +5608,10 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
-                                }
-                            }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
-                        }
-                    }
+                    CARD_PASSES[0].fetch_add(hash_passes.len() as u64, Ordering::Relaxed);
+                    CARD_PASSES[1].fetch_add(hash_passes.iter().map(|p| u64::from(p.span.pieces)).sum::<u64>(), Ordering::Relaxed);
+                    let n = card_passes(work, list, &hash_passes, hash_table.as_ref(), table::stat::HASH_LISTS);
+                    CARD_PASSES[3].fetch_add(n, Ordering::Relaxed);
                     if let (Some(stamps), Some((_, passes))) = (&work.stamps, parts) {
                         stamps.end(list, passes);
                     }
@@ -5585,6 +5704,45 @@ impl Host {
             if let Some(n) = stamp {
                 plan.stamped.push((n, true));
             }
+            // (Not the pieces compared ahead of the sends.)
+            let befores: Vec<(&CardRange, ID3D12Resource, u32)> = plan
+                .ranges
+                .iter()
+                .filter(|r| r.compared && !r.ahead)
+                .filter_map(|r| match (r.shadow.card_sides(), r.shadow.card_hash_size()) {
+                    (Some((_, Some(before), _)), size) => Some((r, before, size as u32)),
+                    _ => None,
+                })
+                .collect();
+            // Ranges of one copy whose pieces and result places follow each other,
+            // in one mode, go in one pass (`VICTORY_CARD_COMPARE_JOIN=0`: a pass each).
+            let join = compare_join();
+            let mut passes: Vec<table::Pass> = Vec::new();
+            for (r, before, size) in &befores {
+                // (What is only looked at keeps its hashes: what
+                // changed there is the next declared range's to land.)
+                let mode = if flown && !r.picked { 2 } else { 1 };
+                if join
+                    && let Some(p) = passes.last_mut()
+                    && p.buffer.as_raw() == r.shadow.buffer.as_raw()
+                    && p.before.as_raw() == before.as_raw()
+                    && p.size == *size
+                    && p.mode == mode
+                    && p.span.skew == r.span.skew
+                    && p.span.first + p.span.pieces == r.span.first
+                    && p.at + p.span.pieces == r.at
+                {
+                    p.span.pieces += r.span.pieces;
+                    p.span.to = r.span.to;
+                    continue;
+                }
+                passes.push(table::Pass { buffer: &r.shadow.buffer, before, size: *size, span: r.span, at: r.at, mode });
+            }
+            // (`table::compare_on`: the passes in one dispatch.)
+            let prepared = match work.table.as_mut() {
+                Some(t) if table::compare_on() && !passes.is_empty() => t.prepare(&self.device, &passes),
+                _ => None,
+            };
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -5606,48 +5764,9 @@ impl Host {
                     if let (Some(stamps), Some(n)) = (&work.stamps, stamp) {
                         stamps.begin(list, n);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    // Ranges of one copy whose pieces and result places follow each other,
-                    // in one mode, go in one pass (`VICTORY_CARD_COMPARE_JOIN=0`: a pass each).
-                    let join = compare_join();
-                    let mut pending: Option<(u64, u64, u32, crate::shadow::CardSpan, u32, u32)> = None;
-                    let flush = |p: Option<(u64, u64, u32, crate::shadow::CardSpan, u32, u32)>| {
-                        if let Some((buffer, before, size, span, at, mode)) = p {
-                            list.SetComputeRootShaderResourceView(1, buffer);
-                            list.SetComputeRootUnorderedAccessView(2, before);
-                            card_pass(list, &span, size, at, mode);
-                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                        }
-                    };
-                    // (Not the pieces compared ahead of the sends.)
-                    for r in plan.ranges.iter().filter(|r| r.compared && !r.ahead) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        let (buffer, before_at) = (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
-                        let mode = if flown && !r.picked { 2 } else { 1 };
-                        if join
-                            && let Some((b, h, s, span, at, m)) = pending.as_mut()
-                            && *b == buffer
-                            && *h == before_at
-                            && *s == size as u32
-                            && *m == mode
-                            && span.skew == r.span.skew
-                            && span.first + span.pieces == r.span.first
-                            && *at + span.pieces == r.at
-                        {
-                            span.pieces += r.span.pieces;
-                            span.to = r.span.to;
-                            continue;
-                        }
-                        flush(pending.take());
-                        pending = Some((buffer, before_at, size as u32, r.span, r.at, mode));
-                    }
-                    flush(pending.take());
+                    CARD_PASSES[2].fetch_add(passes.len() as u64, Ordering::Relaxed);
+                    let n = card_passes(work, list, &passes, prepared.as_ref(), table::stat::COMPARE_LISTS);
+                    CARD_PASSES[4].fetch_add(n, Ordering::Relaxed);
                     if let (Some(stamps), Some(n)) = (&work.stamps, stamp) {
                         stamps.end(list, n);
                     }
@@ -5673,7 +5792,7 @@ impl Host {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2 || work.table.as_ref().is_some_and(table::Table::low))
     }
 
     /// A cover ([`heat`]): the owed pieces `taken` are compared on the card
@@ -5784,7 +5903,8 @@ impl Host {
                         let run = crate::shadow::CardSpan { pieces: (j - i) as u32, ..r.span };
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        card_pass(list, &run, size as u32, r.at, 2);
+                        let n = card_pass(list, &run, size as u32, r.at, 2);
+                        CARD_PASSES[4].fetch_add(n, Ordering::Relaxed);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                         match read.as_mut() {
@@ -5889,6 +6009,9 @@ impl Host {
         // not read yet: the area starts again only when none is out.
         if !relay() || work.out == 0 {
             work.taken = 0;
+            if let Some(table) = work.table.as_mut() {
+                table.restart();
+            }
         }
     }
 
@@ -7283,7 +7406,7 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(*submitted) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -10948,6 +11071,13 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        crate::stall::presented([
+            SUBMISSION_US[0].load(Ordering::Relaxed),
+            SUBMISSION_US[1].load(Ordering::Relaxed),
+            PREPARING[2].load(Ordering::Relaxed),
+            RESIDENT[1].load(Ordering::Relaxed),
+            MAPPED[1].load(Ordering::Relaxed),
+        ]);
         mesh_dip_check();
         #[cfg(feature = "diagnostics")]
         {
@@ -10972,6 +11102,7 @@ impl Meter {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
         });
+        crate::stall::swapped();
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
@@ -10985,6 +11116,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
         );
         crate::shadow::exact_line(frames);
+        crate::draw::constant_views_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
@@ -10996,7 +11128,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
-            let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [passes, pieces, compares, hash_dispatches, compare_dispatches, scatters] =
+                [0, 1, 2, 3, 4, 5].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let [sync_ticks, check_ticks, syncs, checks] = [0, 1, 2, 3].map(|i| CARD_TICKS[i].swap(0, Ordering::Relaxed));
             let rate = CARD_TICK_RATE.load(Ordering::Relaxed).max(1) as f64;
             let timed = if syncs + checks > 0 {
@@ -11026,11 +11159,15 @@ impl Meter {
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes{timed}",
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes, \
+                     in {hash_dispatches:.0} and {compare_dispatches:.0} dispatches (VICTORY_CARD_HASH_TABLE=1, \
+                     VICTORY_CARD_COMPARE_TABLE=1: one a list), and {scatters:.0} dispatches scattering the sends' words \
+                     (one a copy){timed}",
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
         }
+        table::line(frames);
         compared_line(frames);
         heat::line(frames);
         heat::lean_line(frames);
@@ -11082,6 +11219,11 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+            crate::stall::line(
+                self.logged.elapsed().as_secs_f64(),
+                crate::draw::HEAP_TEXTURES_QUEUE[2].load(Ordering::Relaxed),
+                crate::draw::HEAP_TEXTURES_QUEUE[5].load(Ordering::Relaxed),
+            );
             self.logged = std::time::Instant::now();
             crate::ram::tick();
             tracing::info!(
@@ -11090,6 +11232,7 @@ impl Meter {
             );
             crate::tiles::status();
             crate::truth::status();
+            crate::water::report();
             {
                 let [queued, due, away, partly, oldest] =
                     [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -11133,19 +11276,68 @@ impl Meter {
                     crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                 );
             }
+            // The gate on new blocks of textures (`crate::pool::gate`) and
+            // how full the blocks are: with VICTORY_POOL_GATE=1, or
+            // VICTORY_POOL_REPORT=1 to see them with the gate off.
+            if crate::pool::report()
+                && let Some([used, buffers, targets, line, weighed, block_room]) =
+                    crate::resource::block_terms(host().and_then(|h| h.video_memory()))
+            {
+                let [n, free, q0, h0, q1, h1, q2, h2, q3, h3, given] = crate::pool::fill();
+                let [made, not_made, past, after_wait, waits] =
+                    crate::pool::BLOCKS.each_ref().map(|b| b.load(Ordering::Relaxed));
+                let no_place = crate::draw::HEAP_TEXTURES_NO_PLACE[0].load(Ordering::Relaxed);
+                let no_place_now = crate::draw::HEAP_TEXTURES_NO_PLACE[1].swap(0, Ordering::Relaxed);
+                let [card_n, card_b, pc_n, pc_b] = crate::shadow::by_address_counts();
+                tracing::info!(
+                    "texture blocks{}: {n} blocks ({} MB), {} MB of them free; by how full: {q0} under a quarter (they hold {} MB), \
+                     {q1} up to a half ({} MB), {q2} up to three quarters ({} MB), {q3} fuller ({} MB); a new block: {used} MB in \
+                     use + 64 MB + {buffers} MB kept for card copies of title buffers + {targets} MB kept for render targets = {} \
+                     MB against the line of {line} MB: {}; the queue weighs {weighed} MB; since the start {made} blocks made, \
+                     {past} made without room for textures that could not wait, {after_wait} made after waiting (for \
+                     textures that waited {} ms, VICTORY_POOL_WAIT_MS; 0: never), {given} given back; textures waiting for a \
+                     place: {waits} waits begun, {not_made} requests for a place turned down for want of room, {no_place_now} \
+                     looks at their slots since the last line, {no_place} since the start; title memory by address made since the start: {card_n} pieces ({} MB) in the card's own memory, \
+                     {pc_n} ({} MB) in the PC's",
+                    if crate::pool::gate() { "" } else { " (VICTORY_POOL_GATE unset: a block is made whenever none has room)" },
+                    n * 64,
+                    free >> 20,
+                    h0 >> 20,
+                    h1 >> 20,
+                    h2 >> 20,
+                    h3 >> 20,
+                    used + 64 + buffers + targets,
+                    if block_room != 0 { "one may be made" } else { "none is made, textures take the free pieces" },
+                    crate::pool::wait_bound(),
+                    card_b >> 20,
+                    pc_b >> 20,
+                );
+            }
             {
                 let mode = crate::watch::page_writes();
-                let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
+                let [writes, bytes, guarded, plain, told] =
+                    [0, 1, 2, 3, 4].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
                 let [kept, dropped, slots, uploaded] =
                     [0, 1, 2, 3].map(|i| crate::descriptor::host::PAGE_WRITES[i].load(Ordering::Relaxed));
+                // `told`: those the runtime told the default way
+                // (`VICTORY_STREAM_NOTICE` unset), which open their guarded
+                // blocks and make the placed textures there due whatever
+                // `VICTORY_PAGE_WRITES` says; the words in brackets are of
+                // the others.
                 tracing::info!(
-                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the                      title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to                      plain addresses finished ({}); {kept} ranges under texture views kept for the texture pass ({dropped} dropped);                      {slots} slots of placed textures held their bytes, {uploaded} of them uploaded before the write ({})                      (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
+                    "writes behind the guards, since the start: {writes} DirectStorage writes into physical pages at addresses the \
+                     title had mapped ({} MB); {guarded} guarded 64 KiB blocks of host copies lay under them ({}); {plain} reads to \
+                     plain addresses finished ({}); {told} of these writes told as the kernel's (VICTORY_STREAM_NOTICE unset, the \
+                     default: guarded blocks opened, placed textures due again); {kept} ranges under texture views kept for the \
+                     texture pass ({dropped} dropped); {slots} slots of placed textures held their bytes, {uploaded} of them uploaded \
+                     before the write ({}) (VICTORY_PAGE_WRITES: unset or guards opens the guarded blocks, 0 counts only, 1, slots, all)",
                     bytes >> 20,
                     if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
                     if mode & 4 != 0 { "told as well" } else { "counted only" },
                     if mode & 2 != 0 { "made due again" } else { "left as they were" }
                 );
             }
+            crate::twin::line();
             #[cfg(feature = "diagnostics")]
             tracing::info!(
                 "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
