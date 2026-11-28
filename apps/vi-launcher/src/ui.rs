@@ -28,8 +28,10 @@ const PROJECT_URL: &str = "https://github.com/edsuuu/VI-BR-PORT";
 /// How much of a log the Logs view shows.
 const LOG_TAIL: u64 = 256 * 1024;
 
-/// The window's title (a second launcher finds the first by it).
-pub const TITLE: &str = if update::DEV { "VI-BR-Launcher dev · edsuuu" } else { "VI-BR-Launcher · edsuuu" };
+/// The window's title, its version (and a release's day) after the name: a second launcher
+/// finds the first by it.
+pub static TITLE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("VI-BR-Launcher · edsuuu · {}", update::shown_version()));
 
 pub fn start() -> ExitCode {
     let size = [num("size", "windowWidth"), num("size", "windowHeight")];
@@ -37,7 +39,7 @@ pub fn start() -> ExitCode {
     let fullscreen = config::load(&paths::config_path()).config.fullscreen.unwrap_or(false);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
+            .with_title(TITLE.as_str())
             // The same mark as the executable's icon (mark.rs, build.rs).
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: crate::mark::rgba(64), width: 64, height: 64 }))
             .with_inner_size(size)
@@ -46,7 +48,7 @@ pub fn start() -> ExitCode {
             .with_fullscreen(fullscreen),
         ..Default::default()
     };
-    match eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx))))) {
+    match eframe::run_native(TITLE.as_str(), options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx))))) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
@@ -377,7 +379,7 @@ impl App {
                     run::cancel(running);
                 }
             };
-            self.tray = Tray::new(ctx, TITLE, "VI-BR-Launcher", &text::get(lang, "tray.show"), &text::get(lang, "prep.close_game"), close_game);
+            self.tray = Tray::new(ctx, TITLE.as_str(), "VI-BR-Launcher", &text::get(lang, "tray.show"), &text::get(lang, "prep.close_game"), close_game);
             if self.tray.is_some() {
                 ctx.send_viewport_cmd(if HIDES {
                     egui::ViewportCommand::Visible(false)

@@ -17,6 +17,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // update.rs reads VI_CHANNEL (a dev build names itself so).
     println!("cargo:rerun-if-env-changed=VI_CHANNEL");
+    println!("cargo:rerun-if-env-changed=VI_BUILD_DATE");
     let windows_msvc = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|v| v == "windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|v| v == "msvc");
     if !windows_msvc {

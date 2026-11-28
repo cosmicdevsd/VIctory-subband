@@ -20,8 +20,15 @@ pub const DEV: bool = match option_env!("VI_CHANNEL") {
 };
 
 /// The version as the window shows it: "dev 0.1.0" for a dev build.
+/// The day a release built this launcher (the release workflow sets it); none for a local build.
+pub const BUILD_DATE: Option<&str> = option_env!("VI_BUILD_DATE");
+
 pub fn shown_version() -> String {
-    if DEV { format!("dev {}", current_version()) } else { format!("v{}", current_version()) }
+    let version = if DEV { format!("dev {}", current_version()) } else { format!("v{}", current_version()) };
+    match BUILD_DATE {
+        Some(day) if !day.is_empty() => format!("{version} ({day})"),
+        _ => version,
+    }
 }
 
 pub fn current_version() -> &'static str {

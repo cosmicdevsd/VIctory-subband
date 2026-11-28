@@ -36,7 +36,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         // A launcher already open (maybe in the tray) is brought back instead.
-        if !single::first(ui::TITLE) {
+        if !single::first(ui::TITLE.as_str()) {
             return ExitCode::SUCCESS;
         }
         // The settings' cache folder, for every step and the game (a path
