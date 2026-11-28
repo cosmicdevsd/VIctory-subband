@@ -116,6 +116,8 @@ fn build() -> [u8; 32] {
             "VICTORY_DIV_FIXUP_ZERO_FIRST",
             // How a wave64 program in two host waves numbers its lanes.
             "VICTORY_HALVES_LANE",
+            // Whether the water light's tile lists take a slot a lane on 32-lane hosts.
+            "VICTORY_WATER_TILE_SLOTS",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
