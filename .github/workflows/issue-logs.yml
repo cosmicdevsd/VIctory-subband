@@ -1,0 +1,103 @@
+name: Issue logs
+
+# A new issue with no log attached is hard to reproduce. Comment once, as
+# github-actions, asking for the same logs and machine details the bug form
+# asks for. An enhancement already says what it wants. A body that already
+# links a .log or .txt file, or pastes an engine line ("INFO victory"), does
+# not need the reminder. Issues permission only: this workflow never checks
+# the tree out.
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask for logs when the report has none
+        uses: actions/github-script@v8
+        with:
+          script: |
+            // A .log or .txt link (the name on the link text or in the address),
+            // or a pasted engine line. Naming open.log in prose is not a log.
+            function looksLikeLog(text) {
+              if (text.includes('INFO victory')) return true
+              const file = /\.(?:log|txt)\b/i
+              const link = /\[[^\]]*\]\([^)]*\)|<[^>\s]+>|https?:\/\/[^\s)>]+/g
+              let found
+              while ((found = link.exec(text)) !== null) {
+                if (file.test(found[0])) return true
+              }
+              return false
+            }
+
+            function reminder(marker) {
+              const lines = [
+                'Thanks for the report. A few details will help us reproduce it.',
+                '',
+                'Please add:',
+                '- What happened, what you expected, and the steps',
+                '- The GPU and its memory, Windows 10 or 11, and the PC\'s RAM',
+                '- The launcher and engine versions (both window titles show them) and the profile (Series S or X)',
+                '- Launcher logs from `%APPDATA%\\VI-BR-PORT\\logs\\` (`open.log`, `shaders.log`, `warm.log`), or the launcher\'s Logs panel and its Copy button',
+                '- After a crash, also `%LOCALAPPDATA%\\victory\\data\\7952987A\\crashes.log` and the newest `*.crash.log` in that folder\'s `temp\\`',
+                '',
+                'Paste the text or drag the files into this issue. Thank you.',
+                '',
+                '---',
+                '',
+                'Obrigado pelo relato. Alguns detalhes ajudam a reproduzir.',
+                '',
+                'Por favor, inclua:',
+                '- O que aconteceu, o que era esperado e os passos',
+                '- A placa de vídeo e a memória dela, Windows 10 ou 11, e a RAM do PC',
+                '- As versões do launcher e do motor (os títulos das duas janelas mostram) e o perfil (Series S ou X)',
+                '- Os logs do launcher em `%APPDATA%\\VI-BR-PORT\\logs\\` (`open.log`, `shaders.log`, `warm.log`), ou o painel Logs do launcher e o botão Copy',
+                '- Depois de um crash, também `%LOCALAPPDATA%\\victory\\data\\7952987A\\crashes.log` e o `*.crash.log` mais novo na pasta `temp\\` dessa pasta',
+                '',
+                'Pode colar o texto ou arrastar os arquivos nesta issue. Obrigado.',
+                '',
+                marker,
+              ]
+              return lines.join('\n')
+            }
+
+            const issue = context.payload.issue
+            if (!issue) return
+
+            const labels = (issue.labels || []).map(label => (typeof label === 'string' ? label : label.name))
+            if (labels.includes('enhancement')) {
+              core.info('labelled enhancement; not asking for logs')
+              return
+            }
+
+            const body = issue.body || ''
+            if (looksLikeLog(body)) {
+              core.info('body already has a log link or an engine line')
+              return
+            }
+
+            // Re-runs of this workflow must not post a second copy.
+            const marker = '<!-- issue-logs -->'
+            const { owner, repo } = context.repo
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number: issue.number,
+              per_page: 100,
+            })
+            if (comments.some(comment => (comment.body || '').includes(marker))) {
+              core.info('already asked on this issue')
+              return
+            }
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issue.number,
+              body: reminder(marker),
+            })

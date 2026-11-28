@@ -1,0 +1,5 @@
+# Blank issues stay open. A report that does not fit the bug form can still
+# be filed, and an enhancement can be opened without that form. The issue-logs
+# workflow asks for logs only when the new issue is not labelled enhancement
+# and its body does not already carry a log.
+blank_issues_enabled: true
