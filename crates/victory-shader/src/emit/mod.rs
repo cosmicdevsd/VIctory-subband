@@ -123,7 +123,7 @@ pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES_OFFSET, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -1007,6 +1007,20 @@ pub fn emit(
                 if done(&local) {
                     return local.map(|(shader, _)| shader);
                 }
+            }
+        }
+        // A ballot or mask-derived SCC in a divergent block cannot use a group barrier.
+        // The paired form collects the whole console mask within one host wave.
+        if matches!(&original, Err(ShaderError::Unsupported { what: lower::LANE_MASK_EXCHANGE, .. }))
+            && !PAIRED_FIRST.get()
+            && std::env::var_os("VICTORY_WAVE_PAIRED").is_none_or(|v| v != "1")
+        {
+            let again = emit_paired(c, native, p, st);
+            lower::take_needs();
+            lower::take_meets();
+            report("paired for a divergent lane-mask exchange", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
         // Last of all, for a program that would still ask for 64-lane waves, which this host

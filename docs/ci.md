@@ -14,6 +14,12 @@ each on your machine before you push:
 
 `--locked` everywhere also checks that `Cargo.lock` is up to date.
 
+A second workflow, **Test build** (`.github/workflows/test-build.yml`), builds
+the engine of every pull request (`victory.exe`, release profile, dev
+channel) and keeps it as the run's artifact for two weeks, to try the pull
+request in the game without compiling it: download it from the run's page
+(Summary, Artifacts). It can also be started by hand for any branch.
+
 `cargo xtask rules` prints the repository rules' findings without the test
 harness; `cargo xtask install-hooks` makes every commit run the asset policy.
 
