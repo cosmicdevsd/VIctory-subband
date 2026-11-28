@@ -107,11 +107,50 @@ fn placed_order() -> bool {
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
 /// The bytes of our buffer between reading and writing: what one submission
-/// may do this way (each place read once, however many fills take it).
+/// may do this way (each place read once, however many fills take it). By
+/// default; [`between`] is what is used.
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
+/// The most steps of a submission done this way. By default; [`most`] is
+/// what is used.
 const MOST: usize = 12288;
+
+/// [`BETWEEN`], or `VICTORY_CARD_STEPS_BETWEEN_MB=<n>` MiB (1 to 64; unset:
+/// 4 MiB as before).
+///
+/// Why: a street has 10,000 to 17,000 fills a frame done on the card (run
+/// jogar-dev, 28 Nov), each place read taking at least 256 bytes of the
+/// buffer, and one submission past the buffer is refused whole ("too much at
+/// once") and stands some 40 ms until its flights have landed. Each list of
+/// ours keeps a buffer this size, one per submission in the air (with
+/// `VICTORY_STEP_BUFFERS_KEPT=1` for the run): 8 MiB and 40 in the air are
+/// 320 MB of the card's memory.
+fn between() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_BETWEEN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| (1..=64).contains(mb))
+            .map_or(BETWEEN, |mb| mb << 20)
+    })
+}
+
+/// [`MOST`], or `VICTORY_CARD_STEPS_MOST=<n>` (1,024 to 262,144; unset: 12,288
+/// as before). As for [`between`]: past it a submission is refused whole
+/// ("too many steps depend on it", seen in the boat, run barco-g-tp2T) and
+/// waits for its flights. The plan's cost grows with the steps taken, not
+/// with this bound.
+fn most() -> usize {
+    static STEPS: OnceLock<usize> = OnceLock::new();
+    *STEPS.get_or_init(|| {
+        std::env::var("VICTORY_CARD_STEPS_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (1024..=262_144).contains(n))
+            .unwrap_or(MOST)
+    })
+}
 
 /// Whether the buffer of each list of ours ([`Own`]) is kept for the run
 /// once made, so that the slots its steps make constant views of in title
@@ -312,7 +351,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken.iter().filter(|t| **t).count() > most() {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -683,7 +722,7 @@ fn record(
     }
 }
 
-/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
+/// The list in front of a submission's, and its buffer ([`between`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
@@ -869,7 +908,7 @@ impl Host {
             let at = match places.get(&place) {
                 Some(&at) => at,
                 None => {
-                    if end + len as u64 > BETWEEN {
+                    if end + len as u64 > between() {
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -1008,7 +1047,7 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer(between())?;
         name(&between, || "copies of title memory on the card".into());
         if buffers_kept() {
             // Never given back: slots may show it for the rest of the run.
@@ -1068,8 +1107,8 @@ pub(super) fn log(frames: f64) {
              {steps} steps, {} KB of the buffer between (at most {} steps, {} KB)",
             why.join(", "),
             bytes / 1024,
-            MOST,
-            BETWEEN / 1024
+            most(),
+            between() / 1024
         );
     }
     #[cfg(feature = "diagnostics")]
