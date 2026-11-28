@@ -6,6 +6,13 @@
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
+//! The title asks for 30 Hz, and that flip wait holds every faster frame
+//! back to the interval, so the clock's interval is the frame rate.
+//! `VICTORY_FRAME_INTERVAL_US=<microseconds>` (read once; unset leaves the
+//! title's interval) is the interval the clock ticks by instead: 16667 is
+//! 60 fps, 8333 is 120, and a small value such as 1000 is no cap, because a
+//! frame that already took longer than a tick does not sleep.
+//!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -39,9 +46,43 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Microseconds the title asked for. `0` is a sixtieth, what a title
+/// passes when it leaves the interval unset.
+fn asked_us(length: u32) -> u64 {
+    match length {
+        0 => 16_667,
+        us => u64::from(us),
+    }
+}
+
+/// `VICTORY_FRAME_INTERVAL_US`. `None` when unset, blank or not a number:
+/// the clock then keeps the title's interval. Zero is a number (no wait
+/// between ticks, once the clock's one-nanosecond floor is applied).
+fn parse_interval_us(value: Option<&str>) -> Option<u64> {
+    value?.trim().parse().ok()
+}
+
+/// The switch, read once. The rate is a property of the run: a later change
+/// of the variable must not move a clock that has already started.
+fn override_us() -> Option<u64> {
+    static US: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *US.get_or_init(|| parse_interval_us(std::env::var("VICTORY_FRAME_INTERVAL_US").ok().as_deref()))
+}
+
+/// The next tick after `elapsed_ns` and after `last` (an event happens once
+/// per tick), and how long until it. Split out of `next_tick` so the
+/// override's pacing can be checked without sleeping a frame.
+fn tick_after(first: u64, elapsed_ns: u128, interval_ns: u128, last: u64) -> (u64, Duration) {
+    let interval = interval_ns.max(1);
+    let tick = (first + (elapsed_ns / interval + 1) as u64).max(last + 1);
+    let at = u128::from(tick - first) * interval;
+    (tick, Duration::from_nanos(at.saturating_sub(elapsed_ns) as u64))
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
-/// not part of the rate.
+/// not part of the rate. `VICTORY_FRAME_INTERVAL_US`, when set, is that
+/// interval instead: the title asks for 30 Hz and paces on the flip wait.
 pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
@@ -49,10 +90,22 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    };
+    let title = asked_us(length);
+    let over = override_us();
+    let us = over.unwrap_or(title);
+    if let Some(interval_us) = over {
+        // Once: the title sets its interval again when the mode changes,
+        // and the override has not.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                title_us = title,
+                interval_us,
+                "frame interval overridden (VICTORY_FRAME_INTERVAL_US)"
+            );
+        });
+    }
+    let interval = Duration::from_micros(us);
     tracing::info!(?interval, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -105,17 +158,16 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        // A wait before the title sets an interval. The switch still wins:
+        // otherwise that first tick would be a sixtieth.
+        interval: override_us().map_or(SIXTIETH, Duration::from_micros),
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
+    tick_after(
+        c.first,
+        c.start.elapsed().as_nanos(),
+        c.interval.as_nanos(),
+        last(kind).load(Ordering::Relaxed),
     )
 }
 
@@ -261,5 +313,52 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+    }
+
+    #[test]
+    fn frame_interval_override_parses_microseconds() {
+        assert_eq!(parse_interval_us(None), None);
+        assert_eq!(parse_interval_us(Some("")), None);
+        assert_eq!(parse_interval_us(Some("  ")), None);
+        assert_eq!(parse_interval_us(Some("no")), None);
+        // The rates the switch is for, and a blank around them.
+        assert_eq!(parse_interval_us(Some("16667")), Some(16_667));
+        assert_eq!(parse_interval_us(Some("8333")), Some(8_333));
+        assert_eq!(parse_interval_us(Some("  1000\n")), Some(1_000));
+        assert_eq!(parse_interval_us(Some("0")), Some(0));
+    }
+
+    #[test]
+    fn override_interval_is_what_the_clock_ticks_by() {
+        // What the title asks (30 Hz, and the unset length, a sixtieth).
+        assert_eq!(asked_us(33_333), 33_333);
+        assert_eq!(asked_us(0), 16_667);
+        let pace = |set: Option<&str>, elapsed_us: u128, last: u64| {
+            let us = parse_interval_us(set).unwrap_or(asked_us(33_333));
+            tick_after(0, elapsed_us * 1_000, Duration::from_micros(us).as_nanos(), last)
+        };
+        // Unset: nothing changes, a tick is the title's 30 Hz.
+        let (tick, wait) = pace(None, 0, 0);
+        assert_eq!((tick, wait), (1, Duration::from_micros(33_333)));
+        // 20 ms is still inside that first tick, and already the second
+        // tick of a 60 Hz override (16667 microseconds).
+        assert_eq!(pace(None, 20_000, 0).0, 1);
+        let (tick, wait) = pace(Some("16667"), 0, 0);
+        assert_eq!((tick, wait), (1, Duration::from_micros(16_667)));
+        let (tick, wait) = pace(Some("16667"), 20_000, 0);
+        assert_eq!(tick, 2);
+        assert_eq!(wait, Duration::from_nanos(2 * 16_667_000 - 20_000_000));
+        // 120 Hz, from a clock that has already handed out tick 4.
+        let us = parse_interval_us(Some("8333")).unwrap();
+        let (tick, wait) = tick_after(4, 0, Duration::from_micros(us).as_nanos(), 4);
+        assert_eq!((tick, wait), (5, Duration::from_micros(8_333)));
+        // 1000 microseconds does not hold a frame: 5.5 ms in, the next tick is under
+        // a millisecond away, while 30 Hz is still on tick 1.
+        let (tick, wait) = pace(Some("1000"), 5_500, 0);
+        assert_eq!(tick, 6);
+        assert!(wait < Duration::from_millis(1));
+        assert_eq!(pace(None, 5_500, 0).0, 1);
+        // Garbage is unset: the title's interval stands.
+        assert_eq!(pace(Some("fast"), 0, 0).1, Duration::from_micros(33_333));
     }
 }
