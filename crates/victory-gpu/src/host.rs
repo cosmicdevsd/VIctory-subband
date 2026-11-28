@@ -10356,7 +10356,12 @@ impl Meter {
         } else {
             " (release build)"
         };
-        let text = format!(" | VIctory{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // The engine's version after the numbers, and the day a release built it (VI_BUILD_DATE).
+        let version = match option_env!("VI_BUILD_DATE") {
+            Some(day) if !day.is_empty() => format!("v{} ({day})", env!("CARGO_PKG_VERSION")),
+            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        };
+        let text = format!(" | VIctory{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,

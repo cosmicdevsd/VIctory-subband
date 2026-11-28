@@ -43,5 +43,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // The window title names a dev build (host.rs).
     println!("cargo:rerun-if-env-changed=VI_CHANNEL");
+    // And its version's day, set by the release workflow.
+    println!("cargo:rerun-if-env-changed=VI_BUILD_DATE");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
 }
