@@ -83,7 +83,8 @@ function Get-PlayScriptSettings {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Get-PlayScriptPath), [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { throw "scripts/play.ps1 does not parse: $($errors[0].Message)" }
     $settings = [ordered]@{}
-    $switches = @{ RayTracing = [bool]$RayTracing; Safe = [bool]$Safe }
+    # play.ps1's other switch parameters, never given by the launcher: their branches are not taken.
+    $switches = @{ RayTracing = [bool]$RayTracing; Safe = [bool]$Safe; LowVram = $false; LowRam = $false; InPlace = $false; MouseKeyboard = $false }
     Invoke-PlayScriptStatements -Statements $ast.EndBlock.Statements -Switches $switches -Settings $settings
     if ($settings.Count -eq 0) { throw 'scripts/play.ps1: no $settings found' }
     return $settings
