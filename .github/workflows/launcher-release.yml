@@ -1,4 +1,6 @@
 name: Release
+# Each run says what it releases: the launcher by itself after a push, or what was chosen by hand.
+run-name: "${{ github.event_name == 'push' && 'Release: launcher (automatic)' || format('Release: {0} ({1})', inputs.what, inputs.channel) }}"
 
 # The launcher and the engine are released apart, each its own download,
 # version and tag (or both in one run, as two releases):
@@ -72,6 +74,7 @@ env:
 jobs:
   # What this run releases, for a push and by hand alike.
   plan:
+    name: Plan (version and notes)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -84,6 +87,7 @@ jobs:
       engine_tag: ${{ steps.plan.outputs.engine_tag }}
       vi_channel: ${{ steps.plan.outputs.vi_channel }}
       date: ${{ steps.plan.outputs.date }}
+      what: ${{ steps.plan.outputs.what }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -147,6 +151,7 @@ jobs:
             echo "engine_tag=${prefix}engine-v$version"
             echo "vi_channel=$([ "$channel" = dev ] && echo dev || true)"
             echo "date=$(date -u +%F)"
+            case $what in launcher) echo "what=launcher" ;; engine) echo "what=engine" ;; *) echo "what=launcher + engine" ;; esac
           } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
@@ -154,6 +159,7 @@ jobs:
           path: notes.md
 
   windows:
+    name: "Windows: ${{ needs.plan.outputs.what }}"
     needs: plan
     runs-on: windows-latest
     timeout-minutes: 90
@@ -194,6 +200,7 @@ jobs:
           if-no-files-found: error
 
   linux:
+    name: "Linux: launcher"
     needs: plan
     if: ${{ needs.plan.outputs.launcher == 'true' }}
     runs-on: ubuntu-latest
@@ -232,6 +239,7 @@ jobs:
           if-no-files-found: error
 
   manifest:
+    name: "Files: ${{ needs.plan.outputs.what }} (latest.json, sums)"
     needs: [plan, windows, linux]
     if: ${{ !cancelled() && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
     runs-on: ubuntu-latest
@@ -283,6 +291,7 @@ jobs:
             engine
 
   publish:
+    name: "Publish: ${{ needs.plan.outputs.what }} ${{ needs.plan.outputs.version }}"
     needs: [plan, manifest]
     if: ${{ needs.plan.outputs.publish == 'true' && !cancelled() && needs.manifest.result == 'success' }}
     runs-on: ubuntu-latest
@@ -326,6 +335,7 @@ jobs:
 
   # Pages tells the launchers about a stable launcher release.
   pages:
+    name: "Pages: the launcher's latest.json"
     needs: [plan, publish]
     if: ${{ needs.plan.outputs.publish == 'true' && needs.plan.outputs.launcher == 'true' && needs.plan.outputs.channel == 'stable' && !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest

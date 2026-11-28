@@ -23,6 +23,7 @@ env:
 
 jobs:
   engine:
+    name: Engine (victory.exe)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
