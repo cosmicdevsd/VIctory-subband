@@ -50,6 +50,8 @@
 //! `VICTORY_AMBIENT_SKY=<share>` adds the sky's colour outside rooms
 //! ([`sky`]). `VICTORY_AMBIENT_SHEEN=<share>` keeps the reflections the
 //! title resolves over a floor outdoors ([`sheen`], [`Role::Sheen`]).
+//! `VICTORY_AMBIENT_DROP_VIOLET=1` drops the violet leftovers of other memory
+//! in the title's light before the raise keeps it ([`drop_violet`]).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -472,6 +474,27 @@ fn air_soft() -> bool {
     *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_AIR_SOFT").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_AMBIENT_DROP_VIOLET=1`: what the title's program left in the
+/// light image is dropped before the raise keeps it where it is magenta
+/// (green far under red and blue) or a blue far over green and over red.
+/// Unset: kept, as before.
+///
+/// Why (from another fork's run, `826ba150c` there, not seen on this host):
+/// the probes' resolve can leave leftovers of other memory in the light
+/// image, and the raise bounds what it keeps by luminance alone, which
+/// weighs blue at 0.07: a blue-heavy leftover passes the bound and shows as
+/// a saturated violet glow on lit surfaces (a sheet of paper on the prison
+/// cell's wall, Series S, on an RTX 5080). VIctory-Belobug-AMD dropped the
+/// magenta kind the same way. The sky's light keeps green above 0.4 times
+/// blue and a sunset keeps blue low, so neither is touched. Inside a room
+/// the raise gives the constant and never reads this (`raise`, the early
+/// return), so it acts outside rooms (`VICTORY_AMBIENT_OUTSIDE`) and where
+/// the stencil plane marks no room.
+fn drop_violet() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_DROP_VIOLET").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// `VICTORY_AMBIENT_EDGE=<pixels>` (1-16): where the stencil plane's marking
 /// of a room stops, the room's light (the constant and the key's gain) and
 /// the light outside rooms (the estimate, `VICTORY_AMBIENT_OUTSIDE`) are
@@ -639,7 +662,10 @@ cbuffer Set : register(b0) {
     // (VICTORY_AMBIENT_SHEEN) the share of what an outdoor surface mirrors
     // the reflections are kept over (0: off).
     float sky_share; float sheen_share;
-    float spare0; float spare1;
+    // (VICTORY_AMBIENT_DROP_VIOLET) Whether violet leftovers in the title's
+    // light are dropped before the raise keeps it.
+    float drop_violet;
+    float spare1;
 };
 Texture2D<float> depth : register(t0);
 // The scene's stencil plane (the title's view of plane 1): bit 3 "inside a
@@ -1117,6 +1143,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     float3 was = unpack(light[p]);
+    // (VICTORY_AMBIENT_DROP_VIOLET) Leftovers of other memory: magenta (green
+    // far under red and blue), and the bluer kind the first leaves as a faint
+    // violet (blue over 2.5x green and over red). The bound below weighs blue
+    // at 0.07 and lets them through.
+    if (drop_violet > 0.0) {
+        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -1381,6 +1415,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // (The sky's share acts outside rooms only, as the estimate there.)
     words[32] = if outdoors { sky() } else { 0.0 }.to_bits();
     words[33] = sheen().to_bits();
+    words[34] = if drop_violet() { 1.0f32 } else { 0.0 }.to_bits();
     // (The sheen's pass reads the rooms' share the resolve measured.)
     let measure_rooms = ((key > 0.0 && key_room()) || outdoors || sheen() > 0.0) && views.stencil.is_some();
     let l = &list.list;
