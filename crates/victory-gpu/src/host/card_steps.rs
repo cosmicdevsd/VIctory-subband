@@ -107,11 +107,54 @@ fn placed_order() -> bool {
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
 /// The bytes of our buffer between reading and writing: what one submission
-/// may do this way (each place read once, however many fills take it).
+/// may do this way (each place read once, however many fills take it). By
+/// default; [`between`] is what is used.
 const BETWEEN: u64 = 4 << 20;
 
-/// The most steps of a submission done this way.
+/// The most steps of a submission done this way. By default; [`most`] is
+/// what is used.
 const MOST: usize = 12288;
+
+/// [`BETWEEN`], or `VICTORY_CARD_STEPS_BETWEEN_MB=<n>` MiB (1 to 64; unset:
+/// 4 MiB as before).
+///
+/// Why: a street has 10,000 to 17,000 fills a frame done on the card (run
+/// jogar-dev, 28 Nov), each place read taking at least 256 bytes of the
+/// buffer, and one submission past the buffer is refused whole ("too much at
+/// once") and stands some 40 ms until its flights have landed. Each list of
+/// ours keeps a buffer this size, one per submission in the air (with
+/// `VICTORY_STEP_BUFFERS_KEPT=1` for the run): 8 MiB and 40 in the air are
+/// 320 MB of the card's memory.
+fn between() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| between_of(std::env::var("VICTORY_CARD_STEPS_BETWEEN_MB").ok().as_deref()))
+}
+
+/// [`between`] for the switch's value.
+fn between_of(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|mb| (1..=64).contains(mb))
+        .map_or(BETWEEN, |mb| mb << 20)
+}
+
+/// [`MOST`], or `VICTORY_CARD_STEPS_MOST=<n>` (1,024 to 262,144; unset: 12,288
+/// as before). As for [`between`]: past it a submission is refused whole
+/// ("too many steps depend on it", seen in the boat, run barco-g-tp2T) and
+/// waits for its flights. The plan's cost grows with the steps taken, not
+/// with this bound.
+fn most() -> usize {
+    static STEPS: OnceLock<usize> = OnceLock::new();
+    *STEPS.get_or_init(|| most_of(std::env::var("VICTORY_CARD_STEPS_MOST").ok().as_deref()))
+}
+
+/// [`most`] for the switch's value.
+fn most_of(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (1024..=262_144).contains(n))
+        .unwrap_or(MOST)
+}
 
 /// Whether the buffer of each list of ours ([`Own`]) is kept for the run
 /// once made, so that the slots its steps make constant views of in title
@@ -312,7 +355,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         if writes.iter().any(|w| w.0 < w.1) {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken.iter().filter(|t| **t).count() > most() {
             return Err("too many steps depend on it");
         }
         for (i, d) in does.iter().enumerate() {
@@ -594,6 +637,45 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
+/// Whether the fills a submission has done on the card find where their bytes
+/// go with one lock of each list, and make their slots with one taking of
+/// the heaps' lock for some at a time (`VICTORY_STEP_SLOTS_BATCHED=1`; off by
+/// default: a list looked for and locked, and the heaps' lock taken and the
+/// heap looked for, for each fill).
+///
+/// Why: 10,000 to 17,000 fills a frame are done on the card in a street (run
+/// jogar-dev, 28 Nov), on the submitting thread for the first part and on
+/// eight threads it waits for in the second. The same steps, slots and views
+/// are made either way.
+fn slots_batched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STEP_SLOTS_BATCHED"))
+}
+
+/// [`fill_to`] for each of `wanted` (a list by address, a place in it), each
+/// list locked once.
+fn fills_to(runs: &[&HostList], wanted: impl Iterator<Item = (usize, usize)>) -> HashMap<(usize, usize), FillTo> {
+    let mut by_list: HashMap<usize, Vec<usize>> = HashMap::default();
+    for (list, i) in wanted {
+        by_list.entry(list).or_default().push(i);
+    }
+    let mut out = HashMap::default();
+    for list in runs {
+        let at = std::ptr::from_ref::<HostList>(list) as usize;
+        // (A list named twice is looked at once.)
+        let Some(places) = by_list.remove(&at) else {
+            continue;
+        };
+        let deferred = list.deferred();
+        for i in places {
+            if let Some(Step::Fill(_, _, _, Some(to))) = deferred.copies.get(i) {
+                out.insert((at, i), to.clone());
+            }
+        }
+    }
+    out
+}
+
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
 fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
@@ -683,7 +765,7 @@ fn record(
     }
 }
 
-/// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
+/// The list in front of a submission's, and its buffer ([`between`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
@@ -700,6 +782,45 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Whether a release build says why submissions were refused, by reason, and
+/// the most steps and bytes one submission had done this way, on a line
+/// beside the frame-rate line (`VICTORY_CARD_STEPS_WHY=1`; off by default:
+/// the reasons are named only by the diagnostics build's blame).
+///
+/// Why: in the city (run jogar-dev, 28 Nov) 0.3 to 1.1 submissions a frame
+/// were refused, and each stood some 40 ms until the flights had landed
+/// ("title memory read ... a fill of upload memory"): 12 to 37 ms a frame of
+/// the submitting thread, which holds the frame, and the card idle behind it
+/// while the next submissions were prepared. Which check refuses decides
+/// what to do about it (the limits [`MOST`] and [`BETWEEN`] are two of them).
+fn why_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_WHY"))
+}
+
+/// With [`why_on`], since the last frame-rate line: refusals by reason.
+static WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+/// With [`why_on`], since the last frame-rate line: the most steps and the most
+/// bytes of the buffer between that one submission had done on the card.
+static LARGEST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts a refusal for `why` ([`why_on`]).
+fn refused_for(why: &'static str) {
+    if !why_on() {
+        return;
+    }
+    let mut all = WHY.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(w, _)| std::ptr::eq(*w, why) || *w == why) {
+        Some((_, n)) => *n += 1,
+        None => all.push((why, 1)),
+    }
+}
+
+/// Why a submission with flights in its way had nothing taken on the card:
+/// what is in the way is no copy or fill the plan looks at.
+const NOTHING_TAKEN: &str = "what is in the way is no copy or fill (nothing taken)";
 
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
@@ -761,12 +882,17 @@ impl Host {
             self.take_steps(&written, runs)
         };
         match taken {
-            Ok(taken) => taken,
+            Ok(taken) => {
+                if taken.is_none() {
+                    refused_for(NOTHING_TAKEN);
+                }
+                taken
+            }
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                refused_for(why);
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
                 None
             }
         }
@@ -803,6 +929,12 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
+        let fills = slots_batched().then(|| {
+            fills_to(
+                runs,
+                chosen.iter().filter(|&&(i, _)| matches!(does[i], Does::Fill { .. })).map(|&(i, _)| steps[i]),
+            )
+        });
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -825,7 +957,7 @@ impl Host {
             let at = match places.get(&place) {
                 Some(&at) => at,
                 None => {
-                    if end + len as u64 > BETWEEN {
+                    if end + len as u64 > between() {
                         return Err("too much at once");
                     }
                     if !mapped(src, src + len, &mut room) {
@@ -857,7 +989,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fills.as_ref().map_or_else(|| fill_to(runs, steps[i]), |fills| fills.get(&steps[i]).cloned()) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -930,6 +1062,19 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
+            if slots_batched() {
+                let mine: Vec<(usize, u32, u64, u32)> = ops
+                    .iter()
+                    .filter_map(|op| match &op.to {
+                        To::Slot(heap, index) if *index as usize / 4 % parts == part => {
+                            Some((*heap, *index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                crate::descriptor::constant_slots(&mine, &own.between, !buffers_kept());
+                return;
+            }
             for op in &ops {
                 if let To::Slot(heap, index) = &op.to
                     && *index as usize / 4 % parts == part
@@ -943,6 +1088,10 @@ impl Host {
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        if why_on() {
+            LARGEST[0].fetch_max(chosen.len() as u64, Ordering::Relaxed);
+            LARGEST[1].fetch_max(end, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
@@ -960,7 +1109,7 @@ impl Host {
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let between = self.uav_buffer(between())?;
         name(&between, || "copies of title memory on the card".into());
         if buffers_kept() {
             // Never given back: slots may show it for the rest of the run.
@@ -1008,6 +1157,22 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    if why_on() {
+        let why = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut why: Vec<String> = why.iter().map(|(w, n)| format!("{w}: {:.2}", *n as f64 / frames)).collect();
+        if why.is_empty() {
+            why.push("none".into());
+        }
+        let [steps, bytes] = LARGEST.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            "steps on the card, per frame, submissions refused by why (VICTORY_CARD_STEPS_WHY): {}; the largest one done this way: \
+             {steps} steps, {} KB of the buffer between (at most {} steps, {} KB)",
+            why.join(", "),
+            bytes / 1024,
+            most(),
+            between() / 1024
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1034,6 +1199,23 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The limits' switches: unset, empty, out of bounds or not a number
+    /// leave them as they were.
+    #[test]
+    fn the_limits_stay_unless_set_within_bounds() {
+        assert_eq!(between_of(None), BETWEEN);
+        assert_eq!(between_of(Some("")), BETWEEN);
+        assert_eq!(between_of(Some("0")), BETWEEN);
+        assert_eq!(between_of(Some("65")), BETWEEN);
+        assert_eq!(between_of(Some(" 8 ")), 8 << 20);
+        assert_eq!(between_of(Some("64")), 64 << 20);
+        assert_eq!(most_of(None), MOST);
+        assert_eq!(most_of(Some("many")), MOST);
+        assert_eq!(most_of(Some("1023")), MOST);
+        assert_eq!(most_of(Some("262145")), MOST);
+        assert_eq!(most_of(Some("49152")), 49152);
+    }
 
     /// Writers of ranges in 64 MiB of address space, up to 64 KiB long, and
     /// asks of 256 bytes to 4 KiB: as the flights' declared ranges and the
