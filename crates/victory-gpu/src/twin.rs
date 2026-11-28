@@ -15,7 +15,8 @@
 //! address is given it (the scatter came first). The distance that comes up
 //! most is the CPU view's ([`DELTA`]).
 //!
-//! Each GPU page a batch maps is checked against its CPU twin, and counted;
+//! With `VICTORY_MAP_CHECK=1` (off by default) each GPU page a batch maps is
+//! checked against its CPU twin, and counted;
 //! `VICTORY_MAP_FROM_TWIN=1` (off by default) maps it from the twin instead
 //! of the pool. `VICTORY_MAP_TRACE=1` (off by default) logs, for each
 //! texture read from heap pages a batch mapped, which mapping it read.
@@ -114,7 +115,21 @@ fn compare(pool: Option<(usize, u64)>, twin: Option<(usize, u64)>) -> Seen {
 /// given, or with the twin as the source of a page whose twin shows another
 /// page ([`from_twin`]).
 pub(crate) fn before(ranges: Vec<(u64, u64, u64)>) -> Vec<(u64, u64, u64)> {
+    if !checking() {
+        COUNTS[CALLS].fetch_add(1, Relaxed);
+        return ranges;
+    }
     before_with(ranges, from_twin())
+}
+
+/// Whether each page a batch maps is checked against its CPU twin
+/// (`VICTORY_MAP_CHECK=1`, or `VICTORY_MAP_FROM_TWIN=1`, which needs the
+/// check). Off by default: the check takes a lock and looks up the views of
+/// the pool page for each page the title streams in, on the title's thread,
+/// and its line every 5 s is left out.
+fn checking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| from_twin() || std::env::var_os("VICTORY_MAP_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// [`before`]; `swap`: [`from_twin`].
@@ -305,10 +320,11 @@ pub(crate) fn read(at: usize, len: usize) {
     }
 }
 
-/// For the 5-second statistics: nothing until a batch was called.
+/// For the 5-second statistics: nothing until a batch was called, nor
+/// while neither the check ([`checking`]) nor `VICTORY_MAP_IN_ORDER` is on.
 pub(crate) fn line() {
     let c: Vec<u64> = COUNTS.iter().map(|n| n.load(Relaxed)).collect();
-    if c[CALLS] == 0 {
+    if c[CALLS] == 0 || !checking() && ORDERED[0].load(Relaxed) == 0 {
         return;
     }
     let delta = DELTA.load(Relaxed);
