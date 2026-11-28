@@ -8,6 +8,9 @@
 # -Console      series-s (the default: the profile for 8 GB cards) or series-x
 # -MouseKeyboard  mouse and keyboard drive the pad (WASD, the mouse for the camera); the keys are in
 #               %LOCALAPPDATA%\victory\bindings.ini, copied from the repository's bindings.ini the first time
+# -Fps          the clock's rate instead of the title's 30 Hz, which the flip wait paces each frame by.
+#               60 and 120 are the usual ones; 0 is no cap. Sets VICTORY_FRAME_INTERVAL_US
+#               (16667, 8333, or 1000 microseconds). Omitted, the title's interval stands.
 # -More         other settings, or other values for these: -More @{VICTORY_THIN='0'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -17,7 +20,8 @@ param(
     [switch]$MouseKeyboard,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [ValidateRange(0, 1000)][int]$Fps
 )
 $settings = @{
     # The base: the title's own upscaler, 1080p, and the pipelines a run draws with written down
@@ -63,6 +67,11 @@ if ($MouseKeyboard) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\bindings.ini') $bindings
     }
     $settings.VICTORY_MNK_BINDINGS = $bindings
+}
+if ($PSBoundParameters.ContainsKey('Fps')) {
+    # 0 is no cap: a 1 ms tick, over before a frame is done. Any other rate is a million
+    # microseconds over it, so 60 is 16667 and 120 is 8333.
+    $settings.VICTORY_FRAME_INTERVAL_US = if ($Fps -eq 0) { '1000' } else { [string][int][Math]::Round(1000000.0 / $Fps) }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
