@@ -414,6 +414,12 @@ impl App {
         self.prep.as_ref().is_some_and(|p| p.game_open)
     }
 
+    /// While a run prepares or the game is open, the options are what it was
+    /// started with: changing them would do nothing until the next Play.
+    fn options_locked(&self) -> bool {
+        self.busy() || self.game_open()
+    }
+
     /// A short line on where the update check stands, if it says anything.
     fn update_state(&self) -> Option<(String, &'static str)> {
         let lang = self.language;
@@ -594,8 +600,13 @@ impl App {
         let foot_id = ui.scope_id().with("options-foot");
         let foot_h: f32 = ui.ctx().data(|d| d.get_temp(foot_id)).unwrap_or(200.0);
         let options_h = (ui.available_height() - foot_h - 18.0).max(60.0);
+        let locked = self.options_locked();
+        if locked {
+            ui.add(egui::Label::new(theme::small(&self.t("panel.locked"), "textSoft").size(theme::type_size("caption"))).wrap());
+        }
         egui::ScrollArea::vertical().id_salt("options-list").max_height(options_h).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
+            ui.add_enabled_ui(!locked, |ui| {
             let mut toggles = Vec::new();
             for opt in options::catalog().options.iter().filter(|o| o.main) {
                 match opt.kind {
@@ -612,6 +623,9 @@ impl App {
                     self.mouse_keyboard_switch(ui);
                 });
             }
+            })
+            .response
+            .on_disabled_hover_text(self.t("panel.locked"));
         });
         let foot = ui.with_layout(Layout::bottom_up(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
@@ -1153,8 +1167,13 @@ impl App {
         let mut close = false;
         let mut save_back = false;
         let mut reset = false;
+        let locked = self.options_locked();
         self.big_card(ui, full, &text::get(lang, "more.title"), &mut close, |app, ui| {
+            if locked {
+                ui.label(theme::small(&text::get(lang, "panel.locked"), "textSoft"));
+            }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_enabled_ui(!locked, |ui| {
                 // A margin on the right: the controls end clear of the card's edge and the scroll bar.
                 egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 24, top: 0, bottom: 12 }).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = num("layout", "sectionGap");
@@ -1167,9 +1186,10 @@ impl App {
                     app.controls_section(ui);
                     app.flags_section(ui);
                 });
+                });
             });
         }, |app, ui| {
-            reset = theme::outline_button(ui, &text::get(app.language, "more.reset"), None, false).clicked();
+            reset = ui.add_enabled_ui(!locked, |ui| theme::outline_button(ui, &text::get(app.language, "more.reset"), None, false)).inner.clicked();
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 let text = text::get(app.language, "more.back");
                 let font = FontId::new(theme::type_size("body"), FontFamily::Name("semibold".into()));

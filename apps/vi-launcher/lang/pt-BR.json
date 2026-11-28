@@ -54,6 +54,7 @@
   "play.status.build": "Pronto para jogar. Antes, compila o victory.exe (segundos se nada mudou).",
   "play.status.build_prepare": "Pronto para jogar. A primeira vez compila o victory.exe e prepara os shaders.",
   "panel.logs": "Logs",
+  "panel.locked": "Com o jogo aberto as opções ficam travadas: mudanças valem na próxima vez que ele abrir.",
   "panel.check_updates": "Procurar atualização",
   "logs.title": "LOGS",
   "logs.empty": "Nada ainda. O log aparece aqui assim que o passo começa.",

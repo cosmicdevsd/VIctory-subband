@@ -54,6 +54,7 @@
   "play.status.build": "Ready to play. victory.exe is built first (seconds when nothing changed).",
   "play.status.build_prepare": "Ready to play. The first time builds victory.exe and prepares the shaders.",
   "panel.logs": "Logs",
+  "panel.locked": "While the game is open the options are locked: changes take effect the next time it opens.",
   "panel.check_updates": "Look for updates",
   "logs.title": "LOGS",
   "logs.empty": "Nothing yet. The log shows here as soon as the step starts.",
