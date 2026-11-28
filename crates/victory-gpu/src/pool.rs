@@ -43,6 +43,25 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    if trim() {
+        let now = now();
+        lock(&TEXTURES).rested(now);
+        lock(&STAGING).rested(now);
+    }
+}
+
+/// Whether the empty blocks past those kept go at the look once a second
+/// ([`room`]), `VICTORY_POOL_TRIM=1`; without it they go when a piece is
+/// next taken, as before.
+///
+/// Up to [`SPARE_KEPT`] empty blocks (4 GiB) stay while the card is under
+/// 85 % of its budget. When render targets come (a world's first frames, a
+/// cutscene: made with no room test) the card passes its budget, and while
+/// the texture queue is refused for room no piece is taken, so nothing let
+/// the empty blocks go: they held the card's memory the targets needed.
+fn trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TRIM").is_some_and(|v| v == "1"))
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
