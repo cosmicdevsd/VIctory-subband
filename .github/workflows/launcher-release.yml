@@ -1,33 +1,44 @@
 name: Release
 
-# Started by hand only. The launcher and the engine are released apart, each its
-# own download, version and tag (or both in one run, as two releases):
+# The launcher and the engine are released apart, each its own download,
+# version and tag (or both in one run, as two releases):
 #   launcher  v<version>          VI-BR-PORT-<version>-windows-x64.zip  VI-BR-Launcher.exe
-#                                 VI-BR-PORT-<version>-linux-x64.zip    vi-launcher (it starts victory.exe
+#                                 VI-BR-PORT-<version>-linux-x64.zip    the launcher (it starts victory.exe
 #                                                                       through Wine or Proton)
 #                                 latest.json: each launcher bundle's address, size and SHA-256
 #   engine    engine-v<version>   VIctory-<version>-windows-x64.zip     victory.exe (next to the launcher, chosen
 #                                                                       in its settings, or with scripts/play.ps1)
+#
+# By itself: a push to main that changes the launcher (apps/vi-launcher, scripts/launcher)
+# releases the launcher alone, stable: the next version after the last v<version> tag (the
+# workspace's version for the first one), its notes the launcher's commits since that tag.
+# A push that changes nothing of the launcher starts nothing.
+# By hand: anything (the engine, both, a dev channel, a version and notes of your own).
+#
 # A dev channel run puts dev- before every name and tag and makes pre-releases.
-# Every release starts with the notes typed when the run is started.
 # With publish off the bundles are only kept as artifacts to look at.
-# With publish on (the default) the release(s) are made; a stable launcher release also puts
+# With publish on the release(s) are made; a stable launcher release also puts
 # latest.json on GitHub Pages, where the launchers look first. An engine release
 # is never marked latest, so the launchers' fallback (the latest release) stays
 # on a launcher release.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/vi-launcher/**"
+      - "scripts/launcher/**"
   workflow_dispatch:
     inputs:
       version:
-        description: "Version, without the v (for example 0.2.0)"
-        required: true
+        description: "Version, without the v (for example 0.2.0); empty: the next one after the last launcher tag"
+        required: false
         type: string
       what:
         description: "What to release: the launcher, the engine, or both (two releases)"
         required: true
         type: choice
         options: [launcher, engine, both]
-        default: both
+        default: launcher
       channel:
         description: "stable: plain names and tags, Pages updated. dev: names and tags start with dev-, pre-releases, Pages untouched"
         required: true
@@ -47,28 +58,105 @@ on:
 permissions:
   contents: read
 
+# One release at a time: two pushes close together release one after the other.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
-  VERSION: ${{ inputs.version }}
-  # Read by the builds when they are compiled: a dev build names itself so.
-  VI_CHANNEL: ${{ inputs.channel == 'dev' && 'dev' || '' }}
-  # The bundles' name prefix and the two releases' tags.
-  PREFIX: ${{ inputs.channel == 'dev' && 'dev-' || '' }}
-  TAG: ${{ inputs.channel == 'dev' && format('dev-v{0}', inputs.version) || format('v{0}', inputs.version) }}
-  ENGINE_TAG: ${{ inputs.channel == 'dev' && format('dev-engine-v{0}', inputs.version) || format('engine-v{0}', inputs.version) }}
-  LAUNCHER: ${{ inputs.what != 'engine' }}
-  ENGINE: ${{ inputs.what != 'launcher' }}
 
 jobs:
+  # What this run releases, for a push and by hand alike.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
+      launcher: ${{ steps.plan.outputs.launcher }}
+      engine: ${{ steps.plan.outputs.engine }}
+      publish: ${{ steps.plan.outputs.publish }}
+      prefix: ${{ steps.plan.outputs.prefix }}
+      tag: ${{ steps.plan.outputs.tag }}
+      engine_tag: ${{ steps.plan.outputs.engine_tag }}
+      vi_channel: ${{ steps.plan.outputs.vi_channel }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          BY_HAND: ${{ github.event_name == 'workflow_dispatch' }}
+          IN_VERSION: ${{ inputs.version }}
+          IN_WHAT: ${{ inputs.what }}
+          IN_CHANNEL: ${{ inputs.channel }}
+          IN_NOTES: ${{ inputs.notes }}
+          IN_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$BY_HAND" = true ]; then
+            what=$IN_WHAT channel=$IN_CHANNEL publish=$IN_PUBLISH version=$IN_VERSION
+          else
+            what=launcher channel=stable publish=true version=
+          fi
+          # The last launcher release (stable tags only: v1.2.3).
+          last=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          if [ -z "$version" ]; then
+            if [ -n "$last" ]; then
+              IFS=. read -r major minor patch <<< "${last#v}"
+              version="$major.$minor.$((${patch%%[-+]*} + 1))"
+            else
+              version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml)
+            fi
+          fi
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' || { echo "not a version: $version"; exit 1; }
+          prefix=; [ "$channel" = dev ] && prefix=dev-
+          tag="${prefix}v$version"
+          if [ "$what" != engine ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "the tag $tag is there already"; exit 1
+          fi
+          # The notes: typed by hand (\n a new line), else the launcher's commits since the last release.
+          if [ "$BY_HAND" = true ]; then
+            printf '%s\n' "$IN_NOTES" | sed 's/\\n/\n/g' > notes.md
+          elif [ -n "$last" ]; then
+            { echo "Launcher changes since $last:"; echo;
+              git log --no-merges --format='- %s' "$last..HEAD" -- apps/vi-launcher scripts/launcher; } > notes.md
+          else
+            printf '%s\n' "The first VI-BR-Launcher: it prepares the shaders and starts the game with its presets, no scripts needed, and updates itself." \
+              "" "O primeiro VI-BR-Launcher: prepara os shaders e abre o jogo com os presets, sem script, e se atualiza sozinho." > notes.md
+          fi
+          cat notes.md
+          {
+            echo "version=$version"
+            echo "channel=$channel"
+            echo "launcher=$([ "$what" != engine ] && echo true || echo false)"
+            echo "engine=$([ "$what" != launcher ] && echo true || echo false)"
+            echo "publish=$publish"
+            echo "prefix=$prefix"
+            echo "tag=$tag"
+            echo "engine_tag=${prefix}engine-v$version"
+            echo "vi_channel=$([ "$channel" = dev ] && echo dev || true)"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes.md
+
   windows:
+    needs: plan
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      # Read by the builds when they are compiled: a dev build names itself so.
+      VI_CHANNEL: ${{ needs.plan.outputs.vi_channel }}
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
     steps:
       - uses: actions/checkout@v5
       - name: Version
         shell: pwsh
         run: |
-          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$') { throw "not a version: $env:VERSION" }
           (Get-Content Cargo.toml -Raw) -replace '(?m)^(\[workspace\.package\][^\[]*?version\s*=\s*")[^"]+', "`${1}$env:VERSION" | Set-Content Cargo.toml -NoNewline
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -84,8 +172,8 @@ jobs:
       - name: Bundles
         shell: pwsh
         run: |
-          if ($env:ENGINE -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ inputs.channel }} -Built -Out bundle -NoLauncher }
-          if ($env:LAUNCHER -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ inputs.channel }} -Built -Out bundle }
+          if ($env:ENGINE -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle -NoLauncher }
+          if ($env:LAUNCHER -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
@@ -93,15 +181,18 @@ jobs:
           if-no-files-found: error
 
   linux:
-    if: ${{ inputs.what != 'engine' }}
+    needs: plan
+    if: ${{ needs.plan.outputs.launcher == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      VI_CHANNEL: ${{ needs.plan.outputs.vi_channel }}
+      PREFIX: ${{ needs.plan.outputs.prefix }}
     steps:
       - uses: actions/checkout@v5
       - name: Version
-        run: |
-          echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'
-          sed -i "/^\[workspace.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+        run: sed -i "/^\[workspace.package\]/,/^\[/ s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
@@ -122,13 +213,19 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x64
-          path: bundle/${{ env.PREFIX }}VI-BR-PORT-${{ inputs.version }}-linux-x64.zip
+          path: bundle/${{ needs.plan.outputs.prefix }}VI-BR-PORT-${{ needs.plan.outputs.version }}-linux-x64.zip
           if-no-files-found: error
 
   manifest:
-    needs: [windows, linux]
+    needs: [plan, windows, linux]
     if: ${{ !cancelled() && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PREFIX: ${{ needs.plan.outputs.prefix }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -171,26 +268,35 @@ jobs:
             engine
 
   publish:
-    if: ${{ inputs.publish && !cancelled() && needs.manifest.result == 'success' }}
-    needs: manifest
+    needs: [plan, manifest]
+    if: ${{ needs.plan.outputs.publish == 'true' && !cancelled() && needs.manifest.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      PREFIX: ${{ needs.plan.outputs.prefix }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      ENGINE_TAG: ${{ needs.plan.outputs.engine_tag }}
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: release-files
           path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: notes
+          path: .
       - name: GitHub release(s)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          NOTES: ${{ inputs.notes }}
         run: |
-          # The typed notes, each \n made a new line.
-          printf '%s\n' "$NOTES" | sed 's/\\n/\n/g' > notes.md
           pre=()
-          if [ "${{ inputs.channel }}" = dev ]; then pre=(--prerelease); fi
+          if [ "$CHANNEL" = dev ]; then pre=(--prerelease); fi
           if [ "$LAUNCHER" = true ]; then
             gh release create "$TAG" --repo "$REPO" --target "${{ github.sha }}" \
               --title "VI-BR-PORT launcher ${PREFIX}$VERSION" --notes-file notes.md --generate-notes "${pre[@]}" \
@@ -204,8 +310,8 @@ jobs:
 
   # Pages tells the launchers about a stable launcher release.
   pages:
-    if: ${{ inputs.publish && inputs.what != 'engine' && inputs.channel == 'stable' && !cancelled() && needs.publish.result == 'success' }}
-    needs: publish
+    needs: [plan, publish]
+    if: ${{ needs.plan.outputs.publish == 'true' && needs.plan.outputs.launcher == 'true' && needs.plan.outputs.channel == 'stable' && !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
