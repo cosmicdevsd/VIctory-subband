@@ -12,7 +12,10 @@ name: Release
 # By itself: a push to main that changes the launcher (apps/vi-launcher, scripts/launcher)
 # releases the launcher alone, stable: the next version after the last v<version> tag (the
 # workspace's version for the first one), its notes the launcher's commits since that tag.
-# A push that changes nothing of the launcher starts nothing.
+# A push that changes nothing of the launcher starts nothing. The launcher and the engine have
+# versions of their own (an engine alone: the next after the last engine-v<version> tag), and
+# each build shows its version and the day it was built in its window's title (VI_BUILD_DATE);
+# the releases are named by both too.
 # By hand: anything (the engine, both, a dev channel, a version and notes of your own).
 #
 # A dev channel run puts dev- before every name and tag and makes pre-releases.
@@ -80,6 +83,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       engine_tag: ${{ steps.plan.outputs.engine_tag }}
       vi_channel: ${{ steps.plan.outputs.vi_channel }}
+      date: ${{ steps.plan.outputs.date }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -99,11 +103,14 @@ jobs:
           else
             what=launcher channel=stable publish=true version=
           fi
-          # The last launcher release (stable tags only: v1.2.3).
+          # Each has its own versions: the last launcher release (stable tags only: v1.2.3), and
+          # for an engine alone the last engine release (engine-v1.2.3).
           last=$(git tag --list 'v[0-9]*' --sort=-v:refname | head -n1)
+          from=$last
+          [ "$what" = engine ] && from=$(git tag --list 'engine-v[0-9]*' --sort=-v:refname | head -n1)
           if [ -z "$version" ]; then
-            if [ -n "$last" ]; then
-              IFS=. read -r major minor patch <<< "${last#v}"
+            if [ -n "$from" ]; then
+              IFS=. read -r major minor patch <<< "${from##*v}"
               version="$major.$minor.$((${patch%%[-+]*} + 1))"
             else
               version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml)
@@ -114,6 +121,9 @@ jobs:
           tag="${prefix}v$version"
           if [ "$what" != engine ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             echo "the tag $tag is there already"; exit 1
+          fi
+          if [ "$what" != launcher ] && git rev-parse -q --verify "refs/tags/${prefix}engine-v$version" >/dev/null; then
+            echo "the tag ${prefix}engine-v$version is there already"; exit 1
           fi
           # The notes: typed by hand (\n a new line), else the launcher's commits since the last release.
           if [ "$BY_HAND" = true ]; then
@@ -136,6 +146,7 @@ jobs:
             echo "tag=$tag"
             echo "engine_tag=${prefix}engine-v$version"
             echo "vi_channel=$([ "$channel" = dev ] && echo dev || true)"
+            echo "date=$(date -u +%F)"
           } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
@@ -150,6 +161,8 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
       # Read by the builds when they are compiled: a dev build names itself so.
       VI_CHANNEL: ${{ needs.plan.outputs.vi_channel }}
+      # The day the builds show beside their version.
+      VI_BUILD_DATE: ${{ needs.plan.outputs.date }}
       LAUNCHER: ${{ needs.plan.outputs.launcher }}
       ENGINE: ${{ needs.plan.outputs.engine }}
     steps:
@@ -188,6 +201,8 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       VI_CHANNEL: ${{ needs.plan.outputs.vi_channel }}
+      # The day the builds show beside their version.
+      VI_BUILD_DATE: ${{ needs.plan.outputs.date }}
       PREFIX: ${{ needs.plan.outputs.prefix }}
     steps:
       - uses: actions/checkout@v5
@@ -281,6 +296,7 @@ jobs:
       LAUNCHER: ${{ needs.plan.outputs.launcher }}
       ENGINE: ${{ needs.plan.outputs.engine }}
       CHANNEL: ${{ needs.plan.outputs.channel }}
+      DAY: ${{ needs.plan.outputs.date }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -299,12 +315,12 @@ jobs:
           if [ "$CHANNEL" = dev ]; then pre=(--prerelease); fi
           if [ "$LAUNCHER" = true ]; then
             gh release create "$TAG" --repo "$REPO" --target "${{ github.sha }}" \
-              --title "VI-BR-PORT launcher ${PREFIX}$VERSION" --notes-file notes.md --generate-notes "${pre[@]}" \
+              --title "VI-BR-PORT launcher ${PREFIX}$VERSION ($DAY)" --notes-file notes.md --generate-notes "${pre[@]}" \
               out/launcher/*.zip out/launcher/latest.json out/launcher/SHA256SUMS
           fi
           if [ "$ENGINE" = true ]; then
             gh release create "$ENGINE_TAG" --repo "$REPO" --target "${{ github.sha }}" --latest=false \
-              --title "VIctory engine ${PREFIX}$VERSION" --notes-file notes.md --generate-notes "${pre[@]}" \
+              --title "VIctory engine ${PREFIX}$VERSION ($DAY)" --notes-file notes.md --generate-notes "${pre[@]}" \
               out/engine/*.zip out/engine/SHA256SUMS
           fi
 
