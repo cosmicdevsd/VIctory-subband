@@ -11444,7 +11444,11 @@ impl Host {
             // it, or the copy would write a buffer the compositor holds
             // (device removed, 0x887A002B).
             send_thread::wait_idle();
+            // Reflex (`VICTORY_REFLEX`, or frame generation): markers around
+            // the present; nothing without the switches.
+            let presenting = crate::streamline::present_begins();
             p.present(frame);
+            crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -11619,7 +11623,11 @@ impl Host {
             // it, or the copy would write a buffer the compositor holds
             // (device removed, 0x887A002B).
             send_thread::wait_idle();
+            // Reflex (`VICTORY_REFLEX`, or frame generation): markers around
+            // the present; nothing without the switches.
+            let presenting = crate::streamline::present_begins();
             p.present(frame);
+            crate::streamline::present_ends(presenting);
             p.meter.frame(p.hwnd);
         }
         Some(false)
