@@ -1917,6 +1917,83 @@ pub(crate) fn targets_presented(frame: u64) {
         mb(crate::pool::texture_room()),
         if room(Some([budget, used, 0, 0])) { "yes" } else { "no" }
     );
+    targets_overlap_line();
+}
+
+/// `VICTORY_TARGETS_OVERLAP=1` (off by default): with the line on the room
+/// for textures, one on the title textures the host writes (targets, depth,
+/// unordered access) that have a host copy: their count, the card's bytes of
+/// those copies, the bytes of title memory under them, and of those the
+/// bytes no two of them share.
+///
+/// Each such texture has a host texture of its own, in memory of its own,
+/// although the title may place several in the same memory, as console
+/// titles do with targets that live in different passes of a frame. The
+/// difference between the last two figures is the card's memory that host
+/// textures placed as the title placed them would save: the measure for
+/// whether that work is worth doing (render targets were 1.4 to 1.7 GB with
+/// the Series S profile, 2.3 to 3.1 GB with the Series X one).
+#[cfg(windows)]
+fn targets_overlap_line() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_OVERLAP").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let (mut count, mut host_bytes, mut title_bytes, mut busy) = (0u64, 0u64, 0u64, 0u64);
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: a texture leaves the table before it is freed, under
+            // the lock held here (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            if fills(&r.desc) {
+                continue;
+            }
+            // (Not waited for: one being made now is counted next time.)
+            let Ok(made) = r.host.made.try_lock() else {
+                busy += 1;
+                continue;
+            };
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            let Some(size) = texture_layout(&r.desc).map(|t| t.size) else {
+                continue;
+            };
+            count += 1;
+            host_bytes += host.bytes;
+            title_bytes += size;
+            let start = r.data() as u64;
+            ranges.push((start, start.saturating_add(size)));
+        }
+    }
+    let distinct = distinct_bytes(&mut ranges);
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "render targets with host copies (VICTORY_TARGETS_OVERLAP): {count} holding {} MB of the card; the title's memory under them {} MB, of which {} MB no two share (copies placed as the title placed them would save some {} MB); {busy} being made not counted; {} us",
+        mb(host_bytes),
+        mb(title_bytes),
+        mb(distinct),
+        mb(host_bytes.saturating_sub(distinct)),
+        began.elapsed().as_micros()
+    );
+}
+
+/// The bytes the ranges `[start, end)` cover, each byte once (sorts them).
+#[cfg(any(windows, test))]
+fn distinct_bytes(ranges: &mut [(u64, u64)]) -> u64 {
+    ranges.sort_unstable();
+    let (mut total, mut reach) = (0u64, 0u64);
+    for &(start, end) in ranges.iter() {
+        let start = start.max(reach);
+        if end > start {
+            total += end - start;
+            reach = end;
+        }
+    }
+    total
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -3503,6 +3580,15 @@ mod tests {
         // By hand: that many in all, known or not; 0 keeps none.
         assert_eq!(targets_rule(1600 * MB, true, 1400 * MB, 1445 * MB, true, 256 * MB), (200 * MB, TargetsBy::Hand));
         assert_eq!(targets_rule(0, true, 1400 * MB, 1445 * MB, false, 0).0, 0);
+    }
+
+    #[test]
+    fn bytes_two_targets_share_count_once() {
+        // Two passes' targets in the same 100 bytes, one inside them, one
+        // beside, one alone further on, one empty.
+        let mut ranges = [(300, 340), (0, 100), (50, 150), (0, 100), (10, 20), (150, 160), (500, 500)];
+        assert_eq!(distinct_bytes(&mut ranges), 160 + 40);
+        assert_eq!(distinct_bytes(&mut []), 0);
     }
 
     #[test]
