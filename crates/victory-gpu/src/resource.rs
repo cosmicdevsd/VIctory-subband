@@ -2171,6 +2171,36 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// Whether a texture goes on showing what it showed until its new host copy
+/// is ready (`VICTORY_HOLD_UNTIL_READY=1`; off by default). With the card
+/// near its budget, [`let_go_idle`] lets go of copies idle for 1.5 s, and a
+/// texture back on the screen after that (a cutscene's cut back to a face)
+/// is made and uploaded again: the slots that show it read the neutral
+/// texture, or nothing, meanwhile (issue 14: a character's clothes and skin
+/// black for a frame, several times a second, while the panel's texture
+/// count dropped). With it:
+/// - a copy that already came back once after it was let go is let go
+///   again only after [`RETURNED_IDLE_MS`] idle, and after every other one;
+/// - a title slot written with a view of a texture that has no host copy
+///   yet shows the neutral texture while it waits, not a null view
+///   (`crate::descriptor::host`).
+#[cfg(windows)]
+pub(crate) fn hold_until_ready() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HOLD_UNTIL_READY").is_some_and(|v| v == "1"))
+}
+
+/// How long a host copy that came back once after it was let go must have
+/// been idle to go again, with [`hold_until_ready`] (unless the rule in force
+/// asks for longer).
+#[cfg(windows)]
+const RETURNED_IDLE_MS: u64 = 20_000;
+
+/// Since the start: host copies let go again after they came back once,
+/// and their bytes.
+#[cfg(windows)]
+static LET_GO_AGAIN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2230,15 +2260,23 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
-    // With a limit, the longest idle first.
+    // How long a texture must have been idle: longer for one whose copy
+    // already came back once ([`hold_until_ready`]).
+    let hold = hold_until_ready();
+    let idle_for = |r: &Resource| {
+        if hold && r.host.gone.load(Relaxed) { idle_ms.max(RETURNED_IDLE_MS) } else { idle_ms }
+    };
+    // With a limit, the longest idle first (and, held, the copies that came
+    // back once after all others: bit 63).
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
+            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_for(r), IDLE_FRAMES) {
+                let returned = hold && r.host.gone.load(Relaxed);
+                by_age.push((u64::from(returned) << 63 | used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
@@ -2273,6 +2311,7 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
+        let idle_ms = idle_for(r);
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
@@ -2294,7 +2333,20 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
+            if r.host.gone.swap(true, Relaxed) {
+                let n = LET_GO_AGAIN[0].fetch_add(1, Relaxed) + 1;
+                LET_GO_AGAIN[1].fetch_add(host.bytes, Relaxed);
+                if n == 1 || n.is_multiple_of(500) {
+                    tracing::info!(
+                        "host copies of textures let go again after they came back once, since the start: {n} ({} MB); \
+                         copies that came back: {} ({} MB); VICTORY_HOLD_UNTIL_READY={}",
+                        LET_GO_AGAIN[1].load(Relaxed) >> 20,
+                        KINDS[4].load(Relaxed),
+                        KINDS[5].load(Relaxed) >> 20,
+                        u8::from(hold)
+                    );
+                }
+            }
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
