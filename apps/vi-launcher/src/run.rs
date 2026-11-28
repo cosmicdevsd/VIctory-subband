@@ -292,9 +292,9 @@ fn now() -> i64 {
 
 /// The log file of a step.
 /// How far a running step is, 0..1, from the progress lines the engine prints
-/// into its log: `shaders` prints "<n> shaders in the cache" (its total is
+/// into its log: `shaders` prints `<n> shaders in the cache` (its total is
 /// the last run's, kept by [`note_shader_total`], or about this game's);
-/// `warm` prints "<n> of <total>". None while there is nothing to go by.
+/// `warm` prints `<n> of <total>`. None while there is nothing to go by.
 pub fn step_progress(id: StepId) -> Option<f32> {
     let log = tail(&log_path(id), 16 * 1024);
     match id {
@@ -313,7 +313,7 @@ pub fn step_progress(id: StepId) -> Option<f32> {
     }
 }
 
-/// "<n> shaders in the cache, ..." -> n.
+/// `<n> shaders in the cache, ...` -> n.
 fn shader_count(line: &str) -> Option<usize> {
     let (n, rest) = line.split_once(' ')?;
     rest.starts_with("shaders in the cache").then(|| n.parse().ok()).flatten()

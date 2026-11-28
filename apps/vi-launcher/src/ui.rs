@@ -1504,7 +1504,7 @@ fn strip_ansi(text: &str) -> String {
     out
 }
 
-/// A text with the player's own folder (USERPROFILE: C:Users<name>) written as
+/// A text with the player's own folder (USERPROFILE: `C:\Users\<name>`) written as
 /// %USERPROFILE%, so a log shown or copied does not carry their user name.
 fn mask_user(text: &str) -> String {
     let Some(home) = std::env::var_os("USERPROFILE").map(|h| h.to_string_lossy().into_owned()).filter(|h| h.len() > 3) else {
