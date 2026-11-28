@@ -1499,6 +1499,10 @@ pub(crate) struct HostList {
     rested: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// The DLSS upscaling this list recorded since it was reset (0: none):
+    /// at its submission its depth and motion vectors become what frame
+    /// generation tags at the next present (`crate::streamline`).
+    upscale: std::sync::atomic::AtomicU64,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -4979,6 +4983,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 rested: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
+                upscale: std::sync::atomic::AtomicU64::new(0),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7058,6 +7063,14 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Upscalings these lists recorded, in submission order: the next
+        // present tags the latest (frame generation; nothing without it).
+        for run in runs {
+            let id = run.upscale.swap(0, Ordering::Relaxed);
+            if id != 0 {
+                crate::streamline::submitted(id);
+            }
+        }
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -7710,6 +7723,12 @@ impl Host {
 }
 
 impl HostList {
+    /// This list recorded DLSS upscaling `id` (frame generation takes its
+    /// depth and motion vectors once the list is submitted).
+    pub(crate) fn mark_upscale(&self, id: u64) {
+        self.upscale.store(id, Ordering::Relaxed);
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -7839,6 +7858,9 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // A list reused has not recorded an upscaling yet (frame generation
+        // tags only one this recording submitted).
+        self.upscale.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -10998,7 +11020,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
-        crate::streamline::line(frames);
+        crate::streamline::line(frames, fps);
         crate::queue::behind_line(frames);
         crate::titletime::line(frames);
         card_clock_line(frames, ms);
@@ -11257,7 +11279,16 @@ impl Meter {
             Some(day) if !day.is_empty() => format!("v{} ({day})", env!("CARGO_PKG_VERSION")),
             _ => format!("v{}", env!("CARGO_PKG_VERSION")),
         };
-        let text = format!(" | VIctory{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
+        // With frame generation: the frames the title rendered and those shown
+        // (the generated ones too) apart. Without it, the one rate as before.
+        let rates = match crate::streamline::shown_since() {
+            Some(shown) => format!(
+                "{fps:.0} fps rendered, {:.0} shown",
+                shown as f64 / elapsed.as_secs_f64()
+            ),
+            None => format!("{fps:.0} fps"),
+        };
+        let text = format!(" | VIctory{build} {rates} {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -11445,9 +11476,14 @@ impl Host {
             // it, or the copy would write a buffer the compositor holds
             // (device removed, 0x887A002B).
             send_thread::wait_idle();
-            // Reflex (`VICTORY_REFLEX`, or frame generation): markers around
-            // the present; nothing without the switches.
-            let presenting = crate::streamline::present_begins();
+            // Reflex and frame generation (`VICTORY_REFLEX`, `VICTORY_FRAMEGEN`):
+            // markers, and with frame generation the tags, around the present;
+            // nothing without the switches.
+            let presenting = crate::streamline::present_begins(crate::streamline::Planes {
+                base: (texture, state.0 as u32),
+                overlay: None,
+                size: [width, height],
+            });
             p.present(frame);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -11485,6 +11521,8 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // (Frame generation is off across it, as Streamline asks.)
+            crate::streamline::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -11530,7 +11568,18 @@ impl Host {
         // SAFETY: live resources.
         let descs: Vec<D3D12_RESOURCE_DESC> = planes.iter().map(|(t, ..)| unsafe { t.GetDesc() }).collect();
         let sizes: Vec<(u32, u32)> = descs.iter().map(|d| (d.Width as u32, d.Height)).collect();
-        let (width, height) = compose_size(compose_size_setting(), &sizes)?;
+        // With frame generation (`VICTORY_FRAMEGEN`) the back buffer is the
+        // first plane's size: the scene is then exactly the colour without
+        // the interface it is given, and it does not generate frames at the
+        // interface plane's 3840x2160 for a 1920x1080 scene; the interface is
+        // scaled down by the compose pass. Otherwise `VICTORY_COMPOSE_SIZE`.
+        let (width, height) = if crate::streamline::framegen_ready() {
+            let fg: Vec<[u32; 2]> = sizes.iter().copied().map(|(w, h)| [w, h]).collect();
+            crate::streamline::plan::framegen_back_buffer(&fg).map(|s| (s[0], s[1]))
+        } else {
+            None
+        }
+        .or_else(|| compose_size(compose_size_setting(), &sizes))?;
         let format = swap_format(descs[0].Format);
         let Some(format) = format.filter(|f| composes(*f)) else {
             return self.present(first, first_state, frame);
@@ -11624,9 +11673,14 @@ impl Host {
             // it, or the copy would write a buffer the compositor holds
             // (device removed, 0x887A002B).
             send_thread::wait_idle();
-            // Reflex (`VICTORY_REFLEX`, or frame generation): markers around
-            // the present; nothing without the switches.
-            let presenting = crate::streamline::present_begins();
+            // Reflex and frame generation (`VICTORY_REFLEX`, `VICTORY_FRAMEGEN`):
+            // markers, and with frame generation the scene and interface tags,
+            // around the present; nothing without the switches.
+            let presenting = crate::streamline::present_begins(crate::streamline::Planes {
+                base: (first, first_state),
+                overlay: planes.get(1).map(|&(t, s, _)| (t, s)),
+                size: [width, height],
+            });
             p.present(frame);
             crate::streamline::present_ends(presenting);
             p.meter.frame(p.hwnd);
@@ -11667,9 +11721,30 @@ impl Host {
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            // With frame generation, through Streamline's factory proxy and
+            // on its queue proxy: the swap chain is its proxy.
+            let proxied = crate::streamline::swap_chain_factory(&factory).map(|(proxy, queue)| {
+                proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
+            });
+            let swap_chain = match proxied {
+                Some(Ok(swap_chain)) => {
+                    crate::streamline::swap_chain_made(true, None);
+                    // Frame generation must be off across a change between
+                    // windowed and full screen (Streamline's guide): the
+                    // system's own Alt+Enter is not taken for this window.
+                    if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
+                        let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+                    }
+                    swap_chain
+                }
+                Some(Err(e)) => {
+                    crate::streamline::swap_chain_made(false, Some(&e));
+                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
+                }
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
