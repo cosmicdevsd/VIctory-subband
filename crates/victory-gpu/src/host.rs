@@ -10348,8 +10348,20 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // Which build it is, next to the name: the diagnostics build runs
         // slower on purpose (its checks), and its numbers are not the release's.
-        let build = if cfg!(feature = "diagnostics") { " (diagnostics build)" } else { " (release build)" };
-        let text = format!(" | VIctory{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // VI_CHANNEL=dev at build time (scripts/build-bundle.ps1 -Channel dev, jogar-dev.ps1): a dev build says so.
+        let build = if cfg!(feature = "diagnostics") {
+            " (diagnostics build)"
+        } else if matches!(option_env!("VI_CHANNEL"), Some("dev")) {
+            " (dev build)"
+        } else {
+            " (release build)"
+        };
+        // The engine's version after the numbers, and the day a release built it (VI_BUILD_DATE).
+        let version = match option_env!("VI_BUILD_DATE") {
+            Some(day) if !day.is_empty() => format!("v{} ({day})", env!("CARGO_PKG_VERSION")),
+            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        };
+        let text = format!(" | VIctory{build} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame · {version}");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
