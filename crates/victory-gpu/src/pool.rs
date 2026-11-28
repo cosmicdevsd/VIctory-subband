@@ -375,7 +375,7 @@ pub(crate) fn counted_room() -> u64 {
 /// bytes no texture holds, and `percent` of the rest.
 fn counted(empty: u64, free: u64, percent: u64) -> u64 {
     let empty = empty.min(free);
-    empty + (free - empty) / 100 * percent.min(100)
+    empty + (free - empty).saturating_mul(percent.min(100)) / 100
 }
 
 /// `VICTORY_POOL_GAPS_PERCENT` ([`counted_room`]): 100 unless set.
