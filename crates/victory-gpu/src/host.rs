@@ -4541,7 +4541,7 @@ mod card_steps;
 mod heat;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
-#[cfg(feature = "diagnostics")]
+mod machine;
 mod panel;
 mod place;
 mod send;
@@ -10842,7 +10842,7 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
-    #[cfg(feature = "diagnostics")]
+    /// The numbers panel (F3), in every build.
     panel: panel::Panel,
     /// The swap chain lets a frame be shown at once ([`tearing`]): its flags, kept for
     /// ResizeBuffers, which may not change them.
@@ -10937,7 +10937,6 @@ impl Meter {
     }
 
     /// Whether the next frame counted makes the frame-rate line.
-    #[cfg(feature = "diagnostics")]
     fn line_due(&self) -> bool {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
@@ -11392,7 +11391,6 @@ impl Host {
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             #[cfg(feature = "diagnostics")]
             let watched = crate::popwatch::take(&self.device, list, texture);
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -11436,7 +11434,6 @@ impl Host {
             send_thread::wait_idle();
             p.present(frame);
             showing.next("the frame meter");
-            #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
             showing.end();
@@ -11664,7 +11661,6 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 tearing,
                 presents_tearing: tearing,
@@ -11726,6 +11722,21 @@ impl Host {
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
+    /// The card's name, as its driver gives it.
+    pub(crate) fn adapter_name(&self) -> Option<String> {
+        // SAFETY: a plain query that fills our structure.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1().ok()? };
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(String::from_utf16_lossy(&desc.Description[..len]))
+    }
+
+    /// The card's own memory in bytes.
+    pub(crate) fn adapter_memory(&self) -> Option<u64> {
+        // SAFETY: a plain query that fills our structure.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1().ok()? };
+        Some(desc.DedicatedVideoMemory as u64)
+    }
+
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
