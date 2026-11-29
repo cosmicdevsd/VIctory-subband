@@ -84,6 +84,12 @@ pub(crate) enum Role {
     /// `_TemporalResolve2_Opaque*`): the specular light the title traces
     /// rays for ([`sheen`]).
     Sheen,
+    /// Gives the reflection rays that found nothing the sky's light
+    /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes'):
+    /// no stand-in follows it, it is known so that its dispatches for
+    /// opaque and transparent surfaces can be left out
+    /// (`crate::draw`, `VICTORY_RAYMISS_KEEP`).
+    Miss,
 }
 
 /// The program's part in this, by its name in the container.
@@ -99,10 +105,25 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::LampShadows)
     } else if has(b"CS_TemporalResolve") && has(b"Opaque") {
         Some(Role::Sheen)
+    } else if is_miss(container) {
+        Some(Role::Miss)
     } else {
         None
     }
 }
+
+/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
+fn is_miss(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RayMiss_";
+    container.windows(NAME.len() + 9).any(|w| {
+        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+    })
+}
+
+/// The miss program's first root constant: which surfaces its rays are of
+/// (then water's).
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
 
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
 /// and reads the scene's depth, and where the other writes the light of
@@ -165,6 +186,7 @@ pub(crate) fn wanted(role: Role) -> bool {
         Role::LampShadows => lamp_shadows_off().is_some(),
         Role::Resolve | Role::Radiance | Role::Air => on(),
         Role::Sheen => on() && sheen() > 0.0,
+        Role::Miss => false,
     }
 }
 
@@ -1671,8 +1693,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Sheen => run(&pass.sheen, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Air => run(&pass.air,views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
-            // (Recorded by `unshadow`, above.)
-            Role::LampShadows => {}
+            // (Recorded by `unshadow`, above; no stand-in follows the miss
+            // program, `wanted` never asks for one.)
+            Role::LampShadows | Role::Miss => {}
             Role::Resolve => {
                 // (With the constant, only for the air's bound and the
                 // estimate outside rooms.)
@@ -1852,6 +1875,14 @@ mod tests {
         assert_eq!(parse_share("inf"), 0.0);
         assert_eq!(parse_share(" 0.5 "), 0.5);
         assert_eq!(parse_share("9"), 4.0);
+    }
+
+    #[test]
+    fn the_reflections_miss_program_is_known_by_name() {
+        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
+        assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
+        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert!(!wanted(Role::Miss));
     }
 
     #[test]

@@ -3334,6 +3334,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             if lut_bake {
@@ -3394,6 +3398,38 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// Which surfaces a dispatch of the reflections' miss program
+    /// (`CS_RayMiss`) is of: its first root constant
+    /// ([`crate::ambient::MISS_OPAQUE`], [`crate::ambient::MISS_ALPHA`], then
+    /// water's); `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for
+    /// opaque or transparent surfaces, which is left out
+    /// (`VICTORY_RAYMISS_KEEP=1`: run, as before). Without the ray-tracing
+    /// structures nearly every ray the screen-space march does not resolve
+    /// reaches it, and it gives each the sky's light: on floors seen at a
+    /// grazing angle, a white grain the title's denoiser cannot smooth (tn1
+    /// e2d7854e3, the house's parquet on an RTX 4070 Ti). Left out, those
+    /// rays keep what the screen-space passes found. Water's are kept:
+    /// without them its reflections hold earlier frames' bytes.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -3465,12 +3501,12 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::LampShadows => LAMP_TABLE,
-            Role::Sheen => return false,
+            Role::Sheen | Role::Miss => return false,
         };
         let image = entry(ResourceType::Uav, at);
         let depth = match role {
             Role::Resolve => entry(ResourceType::Srv, crate::ambient::depth_at()),
-            Role::Radiance | Role::Air | Role::LampShadows | Role::Sheen => image,
+            Role::Radiance | Role::Air | Role::LampShadows | Role::Sheen | Role::Miss => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4629,6 +4665,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
