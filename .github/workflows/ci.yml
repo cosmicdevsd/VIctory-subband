@@ -18,6 +18,7 @@ env:
 # Cheapest steps first; docs/ci.md says how to run each one locally.
 jobs:
   check:
+    name: Rules, clippy, docs and tests
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

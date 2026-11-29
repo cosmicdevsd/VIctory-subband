@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod viewcheck;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -217,6 +219,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            crate::cores::raise_helper();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
             /// A round is over, however it ends.
             struct Over;
@@ -714,7 +717,8 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
 
 /// Makes dynamic slot `index` of the host heap behind the title heap at
 /// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
+/// bytes of `buffer` at `gpu`; held by the slot with `hold` (a buffer kept
+/// alive otherwise needs no holding).
 #[cfg(windows)]
 pub(crate) fn constant_slot(
     heap: usize,
@@ -722,13 +726,14 @@ pub(crate) fn constant_slot(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
     size: u32,
+    hold: bool,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.constant_at(index, buffer, gpu, size);
+        host.constant_at(index, buffer, gpu, size, hold);
     }
 }
 
@@ -741,10 +746,25 @@ impl Drop for Heap {
     }
 }
 
+/// Bytes of a render target view as the console's headers define it
+/// (`D3D12XBOX_DESCRIPTOR_RENDER_TARGET_VIEW_SIZE_IN_BYTES`).
+const CONSOLE_RTV_STRIDE: u32 = 112;
+
+/// Whether render target views are spaced as the headers say (112 bytes)
+/// instead of the 128 we reserved: `VICTORY_RTV_STRIDE_112=1`, default off
+/// until measured. A title that bakes the header's constant in (rather than
+/// asking `GetDescriptorHandleIncrementSize`) would otherwise compute
+/// handles that land inside our wider slots.
+fn rtv_stride_112() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RTV_STRIDE_112").is_some_and(|v| v == "1"))
+}
+
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    let rtv = if rtv_stride_112() { CONSOLE_RTV_STRIDE } else { 128 };
+    [32, 16, rtv, 128].get(kind as usize).copied()
 }
 
 /// Device method.

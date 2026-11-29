@@ -1,4 +1,6 @@
 name: Release
+# Each run says what it releases: the launcher by itself after a push, or what was chosen by hand.
+run-name: "${{ github.event_name == 'push' && 'Release: launcher (automatic)' || format('Release: {0} ({1})', inputs.what, inputs.channel) }}"
 
 # The launcher and the engine are released apart, each its own download,
 # version and tag (or both in one run, as two releases):
@@ -72,6 +74,7 @@ env:
 jobs:
   # What this run releases, for a push and by hand alike.
   plan:
+    name: Plan (version and notes)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -84,6 +87,7 @@ jobs:
       engine_tag: ${{ steps.plan.outputs.engine_tag }}
       vi_channel: ${{ steps.plan.outputs.vi_channel }}
       date: ${{ steps.plan.outputs.date }}
+      what: ${{ steps.plan.outputs.what }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -147,13 +151,15 @@ jobs:
             echo "engine_tag=${prefix}engine-v$version"
             echo "vi_channel=$([ "$channel" = dev ] && echo dev || true)"
             echo "date=$(date -u +%F)"
+            case $what in launcher) echo "what=launcher" ;; engine) echo "what=engine" ;; *) echo "what=launcher + engine" ;; esac
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: notes
           path: notes.md
 
   windows:
+    name: "Windows: ${{ needs.plan.outputs.what }}"
     needs: plan
     runs-on: windows-latest
     timeout-minutes: 90
@@ -187,13 +193,14 @@ jobs:
         run: |
           if ($env:ENGINE -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle -NoLauncher }
           if ($env:LAUNCHER -eq 'true') { scripts\build-bundle.ps1 -Version $env:VERSION -Channel ${{ needs.plan.outputs.channel }} -Built -Out bundle }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
           path: bundle/*.zip
           if-no-files-found: error
 
   linux:
+    name: "Linux: launcher"
     needs: plan
     if: ${{ needs.plan.outputs.launcher == 'true' }}
     runs-on: ubuntu-latest
@@ -225,13 +232,14 @@ jobs:
           cp target/release/VI-BR-Launcher "$out/"
           cp LICENSE "$out/"
           (cd "$out" && zip -r "../${PREFIX}VI-BR-PORT-$VERSION-linux-x64.zip" .)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-x64
           path: bundle/${{ needs.plan.outputs.prefix }}VI-BR-PORT-${{ needs.plan.outputs.version }}-linux-x64.zip
           if-no-files-found: error
 
   manifest:
+    name: "Files: ${{ needs.plan.outputs.what }} (latest.json, sums)"
     needs: [plan, windows, linux]
     if: ${{ !cancelled() && needs.windows.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') }}
     runs-on: ubuntu-latest
@@ -242,7 +250,7 @@ jobs:
       LAUNCHER: ${{ needs.plan.outputs.launcher }}
       ENGINE: ${{ needs.plan.outputs.engine }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: bundles
           pattern: "*-x64"
@@ -275,7 +283,7 @@ jobs:
             (cd bundles && sha256sum ${PREFIX}VIctory-*.zip) > engine/SHA256SUMS
             cp bundles/${PREFIX}VIctory-*.zip engine/
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-files
           path: |
@@ -283,6 +291,7 @@ jobs:
             engine
 
   publish:
+    name: "Publish: ${{ needs.plan.outputs.what }} ${{ needs.plan.outputs.version }}"
     needs: [plan, manifest]
     if: ${{ needs.plan.outputs.publish == 'true' && !cancelled() && needs.manifest.result == 'success' }}
     runs-on: ubuntu-latest
@@ -298,11 +307,11 @@ jobs:
       CHANNEL: ${{ needs.plan.outputs.channel }}
       DAY: ${{ needs.plan.outputs.date }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-files
           path: out
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: notes
           path: .
@@ -326,6 +335,7 @@ jobs:
 
   # Pages tells the launchers about a stable launcher release.
   pages:
+    name: "Pages: the launcher's latest.json"
     needs: [plan, publish]
     if: ${{ needs.plan.outputs.publish == 'true' && needs.plan.outputs.launcher == 'true' && needs.plan.outputs.channel == 'stable' && !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
@@ -336,14 +346,14 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-files
           path: files
       - run: mkdir -p site && cp files/launcher/latest.json site/
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
       - id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5

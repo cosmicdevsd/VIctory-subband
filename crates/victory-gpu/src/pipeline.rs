@@ -9,11 +9,11 @@
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
 //!
-//! shortcut: only vertex plus pixel pipelines from streams and compute
-//! pipelines get host pipelines; mesh, tessellation and geometry stages,
-//! and the plain graphics description, keep their containers only. The 32-byte
-//! packet after the header stays zero: titles only copy it inline, which
-//! our null command-list limits keep from running.
+//! Graphics streams and compute descriptions supply host pipeline state, and
+//! so do linked programs (device method 0x1c8, [`create_linked`]).
+//! Tessellation stages and the plain graphics description keep their
+//! containers only. The 32-byte packet after the header stays zero: titles
+//! only copy it inline, which our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
@@ -67,6 +67,9 @@ pub(crate) struct Shader {
     /// A pixel program of the title's decoration bake ([`bakes`]).
     #[cfg(windows)]
     pub(crate) bakes: bool,
+    /// Its part in the colour grading ([`crate::lutwatch`]).
+    #[cfg(windows)]
+    pub(crate) lut: Option<crate::lutwatch::Role>,
     /// A pixel program of the title's characters' G-buffer pass
     /// (`PS_DeferredPed*`): what it samples a capture can save
     /// ([`crate::capture::note_ped_read`]).
@@ -126,6 +129,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 bakes: bakes(bytes),
+                #[cfg(windows)]
+                lut: crate::lutwatch::role(stage, bytes),
                 #[cfg(all(windows, feature = "diagnostics"))]
                 peds: stage == "pixel" && bytes.windows(14).any(|w| w == b"PS_DeferredPed"),
                 #[cfg(windows)]
@@ -176,6 +181,13 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
+                    Ok(t) if quiet_firsts() => tracing::debug!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        user_data = t.host.user_data.len(),
+                        samplers = t.host.samplers.len(),
+                        "shader translated"
+                    ),
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -209,7 +221,7 @@ impl Shader {
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
@@ -226,12 +238,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let used = programs
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
+        .find(|p| p.stage == host.stage)
         .map(|p| p.used)
         .unwrap_or_default();
     Ok(Translated {
@@ -594,8 +601,29 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        if quiet_firsts() {
+            tracing::debug!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        } else {
+            tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        }
     }
+}
+
+/// Whether the lines said once per object as it comes ("first bind", "shader
+/// translated", "host pipeline", "a buffer's host copy is in the card's
+/// memory") are left to the debug level (`VICTORY_QUIET_FIRSTS=1`; off by
+/// default: said, as before).
+///
+/// They come in thousands where a scene loads, from the threads that
+/// translate the title's calls, each a write to the console the run's log
+/// is read from: in the opening's first scene (run intro-fim-1, 28 Nov,
+/// 10:49:05 to :24) 1,758 "first bind" lines, 3,478 copies in the card's
+/// memory, 1,428 mesh pipelines and 1,417 shaders, about 8,500 lines in 20 s
+/// beside 70 lines a second the rest of the run. (What a line costs there
+/// was not measured.)
+pub(crate) fn quiet_firsts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_QUIET_FIRSTS"))
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -615,6 +643,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 #[cfg(windows)]
 pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
     !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+}
+
+/// The shader hashes of the title pipeline `this` (`a+b`), as logged.
+#[cfg(windows)]
+pub(crate) fn shader_hashes(this: This) -> String {
+    if this.is_null() { String::new() } else { make::hashes(&pipeline(this).host) }
 }
 
 /// Host pipelines queued and not made yet.
@@ -741,15 +775,10 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    tracing::trace!(?shaders, "pipeline state");
-    #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
-    #[cfg(windows)]
-    known::note(host.key(), &shaders, host.graphics.as_deref());
-    #[cfg(windows)]
-    make::early(&host);
     #[cfg(windows)]
     let builder = of_builder(&shaders);
+    #[cfg(windows)]
+    let host = pending(&shaders, graphics);
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
@@ -757,6 +786,37 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    hand_out_of(
+        shaders,
+        #[cfg(windows)]
+        host,
+        #[cfg(windows)]
+        builder,
+        iid,
+        out,
+    )
+}
+
+/// What the host pipeline of a new title pipeline will be made from: noted
+/// among the pipelines known, and started early if a run drew with it.
+#[cfg(windows)]
+fn pending(shaders: &[Arc<Shader>], graphics: Option<Box<host::GraphicsState>>) -> Arc<make::Pending> {
+    let host = Arc::new(make::Pending::new(shaders.to_vec(), graphics));
+    known::note(host.key(), shaders, host.graphics.as_deref());
+    make::early(&host);
+    host
+}
+
+/// A pipeline object for the title, of `shaders` and the host pipeline
+/// `host` is or will be (another object may share it: [`create_linked`]).
+fn hand_out_of(
+    shaders: Vec<Arc<Shader>>,
+    #[cfg(windows)] host: Arc<make::Pending>,
+    #[cfg(windows)] builder: bool,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    tracing::trace!(?shaders, "pipeline state");
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -770,6 +830,167 @@ fn hand_out(
         bound: std::sync::atomic::AtomicBool::new(false),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+}
+
+/// What the pipelines of one description of device method 0x1c8 or 0x218
+/// are handed out from.
+struct Linked {
+    shaders: Vec<Arc<Shader>>,
+    #[cfg(windows)]
+    host: Arc<make::Pending>,
+}
+
+/// Device methods 0x1c8's and 0x218's descriptions by key (`crate::device`:
+/// what tells one from another), `None` for one that was refused. The title
+/// passes the same programs in many descriptions, and may pass a
+/// description again: each time it gets an object of its own, of the same
+/// shaders and the same host pipeline, and its programs are not read,
+/// checked or made into containers again.
+static LINKED: Mutex<Option<HashMap<[u8; 32], Option<Linked>>>> = Mutex::new(None);
+
+/// The answer to a description of device method 0x1c8 or 0x218 seen before: a new
+/// pipeline object and `S_OK`, or `E_NOTIMPL` for one that was refused
+/// (`out` is left as it is). `None` for a description not seen yet.
+pub(crate) fn deserialized_again(key: &[u8; 32], iid: *const Iid, out: *mut This) -> Option<HRESULT> {
+    let linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
+    let known = linked.as_ref()?.get(key)?;
+    let Some(known) = known else {
+        return Some(object::E_NOTIMPL);
+    };
+    let shaders = known.shaders.clone();
+    #[cfg(windows)]
+    let host = known.host.clone();
+    drop(linked);
+    Some(hand_out_of(
+        shaders,
+        #[cfg(windows)]
+        host,
+        #[cfg(windows)]
+        false,
+        iid,
+        out,
+    ))
+}
+
+/// Whether two pipelines are of the same containers and, where there are
+/// host pipelines, of the same one (for the test of device method 0x1c8).
+#[cfg(test)]
+pub(crate) fn shares(a: This, b: This) -> bool {
+    let (a, b) = (pipeline(a), pipeline(b));
+    let same = a.shaders.len() == b.shaders.len() && a.shaders.iter().zip(&b.shaders).all(|(x, y)| Arc::ptr_eq(x, y));
+    #[cfg(windows)]
+    let same = same && Arc::ptr_eq(&a.host, &b.host);
+    same
+}
+
+/// Makes a pipeline's host pipeline on this thread, as its first draw would
+/// have a worker do; `Err` says which of its shaders does not translate, or
+/// that the host refused it (for the test of device method 0x1c8).
+#[cfg(all(test, windows))]
+pub(crate) fn made_now(this: This) -> Result<(), String> {
+    let p = pipeline(this);
+    for s in &p.shaders {
+        if let Err(e) = translate(&s.container) {
+            return Err(format!("{s:?}: {e}"));
+        }
+    }
+    match make::now(&p.host) {
+        true => Ok(()),
+        false => Err(format!("{:?}: no host pipeline", p.shaders)),
+    }
+}
+
+/// Whether the container `bytes` translates, translating it now (it is
+/// kept for its pipelines' first use): `Err` says why not
+/// (`VICTORY_PSO_DESERIALIZE_CHECK`). Without a host device nothing is
+/// translated yet, and it is taken to.
+pub(crate) fn translates(stage: &'static str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    if crate::host::host().is_some() && shader(stage, bytes).translated().is_none() {
+        return Err(format!("a {stage} program that does not translate"));
+    }
+    #[cfg(not(windows))]
+    let _ = (stage, bytes);
+    Ok(())
+}
+
+/// Remembers that the description `key` of device method 0x1c8 or 0x218 is refused.
+pub(crate) fn refuse_deserialized(key: [u8; 32]) {
+    let mut linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
+    linked.get_or_insert_with(HashMap::new).insert(key, None);
+}
+
+/// A pipeline of device method 0x1c8: its linked vertex program and pixel
+/// program, if it has one, as containers of ours
+/// (`victory_shader::native::linked_container`), and its graphics state.
+/// From here on it is a pipeline like one from a stream
+/// ([`create_stream`]); the description `key` is answered from it from now
+/// on ([`deserialized_again`]).
+pub(crate) fn create_linked(
+    key: [u8; 32],
+    vertex: &[u8],
+    pixel: Option<&[u8]>,
+    #[cfg(windows)] graphics: host::GraphicsState,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let mut linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
+    // Made under the lock: of two threads that create one description at
+    // once, the second finds the first one's host pipeline.
+    let known = linked.get_or_insert_with(HashMap::new).entry(key).or_insert(None);
+    let known = known.get_or_insert_with(|| {
+        let mut shaders = vec![shader("vertex", vertex)];
+        shaders.extend(pixel.map(|p| shader("pixel", p)));
+        Linked {
+            #[cfg(windows)]
+            host: pending(&shaders, Some(Box::new(graphics))),
+            shaders,
+        }
+    });
+    let shaders = known.shaders.clone();
+    #[cfg(windows)]
+    let host = known.host.clone();
+    drop(linked);
+    hand_out_of(
+        shaders,
+        #[cfg(windows)]
+        host,
+        #[cfg(windows)]
+        false,
+        iid,
+        out,
+    )
+}
+
+/// A pipeline of device method 0x218: its program as a container of ours
+/// (`victory_shader::native::deserialized_compute_container`). From here on
+/// it is a pipeline like one of `CreateComputePipelineState`
+/// ([`create_compute`]); the description `key` is answered from it from
+/// now on ([`deserialized_again`]).
+pub(crate) fn create_deserialized_compute(key: [u8; 32], container: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
+    let mut linked = LINKED.lock().unwrap_or_else(|e| e.into_inner());
+    let known = linked.get_or_insert_with(HashMap::new).entry(key).or_insert(None);
+    let known = known.get_or_insert_with(|| {
+        let shaders = vec![shader("compute", container)];
+        Linked {
+            #[cfg(windows)]
+            host: pending(&shaders, None),
+            shaders,
+        }
+    });
+    let shaders = known.shaders.clone();
+    #[cfg(windows)]
+    let host = known.host.clone();
+    drop(linked);
+    hand_out_of(
+        shaders,
+        #[cfg(windows)]
+        host,
+        #[cfg(windows)]
+        false,
+        iid,
+        out,
+    )
 }
 
 /// Device method.

@@ -91,6 +91,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lds;
+mod linked;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -110,8 +111,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 #[cfg(all(test, windows))]
-mod wave64_tests;
-mod wave;
+mod wave64_tests;mod wave;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -489,6 +489,14 @@ thread_local! {
     static PAIRED_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a program every other form refuses on a lane mask exchanged where not every lane
+/// runs (`lower::MASK_EXCHANGED`) tries the paired form ([`emit_paired`]) last:
+/// `VICTORY_WAVE_PAIRED_MASKS=1`. Off by default.
+fn paired_masks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIRED_MASKS").is_some_and(|v| v == "1"))
+}
+
 /// Runs `f` (a translation) with the paired form ([`emit_paired`]) tried for this program before
 /// any other form, exact ones included: for the programs named in `VICTORY_WAVE_PAIRED_FOR`
 /// ([`paired_named`]). (`VICTORY_WAVE_PAIRED=1` tries it for every program, but only after the
@@ -569,6 +577,58 @@ pub fn early_depth_names_any() -> bool {
     std::env::var_os("VICTORY_EARLY_DEPTH_FOR").is_some_and(|v| !v.is_empty())
 }
 
+thread_local! {
+    /// See [`with_null_fill_named`].
+    static NULL_FILL_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the program taken as one named in
+/// `VICTORY_NULL_FILL_FOR` ([`null_fill_named`]) when `on`: its four-channel
+/// pixel-program samples that read nothing but zeros read
+/// [`null_fill_value`] instead (see `lower::null_fill`).
+pub fn with_null_fill_named<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = NULL_FILL_NAMED.replace(on);
+    let r = f();
+    NULL_FILL_NAMED.set(was);
+    r
+}
+
+/// Whether the program whose container's hash is `hash` is one of those named in
+/// `VICTORY_NULL_FILL_FOR`: hashes or their beginnings, separated by commas, as
+/// `VICTORY_EARLY_DEPTH_FOR` names them. Unset (the default): none.
+pub fn null_fill_named(hash: &str) -> bool {
+    static FOR: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let named = FOR.get_or_init(|| {
+        std::env::var("VICTORY_NULL_FILL_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    hash_named(named, hash)
+}
+
+/// Whether some program is named in `VICTORY_NULL_FILL_FOR` ([`null_fill_named`]): a caller
+/// hashes containers only then.
+pub fn null_fill_names_any() -> bool {
+    std::env::var_os("VICTORY_NULL_FILL_FOR").is_some_and(|v| !v.is_empty())
+}
+
+/// What a named program's all-zero samples read instead (`VICTORY_NULL_FILL_VALUE`, in every
+/// channel; default 0.5, the middle of a chroma channel stored as a colour).
+pub(crate) fn null_fill_value() -> f32 {
+    static VALUE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("VICTORY_NULL_FILL_VALUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.5)
+    })
+}
+
+/// Whether the program being lowered is one named in `VICTORY_NULL_FILL_FOR`.
+pub(crate) fn null_fill_on() -> bool {
+    NULL_FILL_NAMED.get()
+}
+
 /// Whether the paired form was explicitly requested for this program by `VICTORY_WAVE_PAIRED=1`
 /// or [`with_paired_first`].
 fn paired_requested() -> bool {
@@ -600,17 +660,21 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    // The version word identifies the stage even when the bitcode is stripped.
+    let geometry = crate::dxbc::u32_at(dxil.data, 0).is_ok_and(|version| version >> 16 == 2);
     let native = crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
+        .filter(|p| {
+            if geometry {
+                p.stage == HwStage::Gs
+            } else {
+                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs)
+            }
         })
+        .min_by_key(|p| p.stage == HwStage::Gs)
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a supported native shader stage",
         })?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -1046,6 +1110,25 @@ pub fn emit(
         {
             return Ok(shader);
         }
+        // A lane mask the two host waves would exchange in a block not every lane runs (the
+        // FSR4 network passes' wait on a flag in memory, `s_and_b64 exec` then `s_cbranch_scc0`
+        // inside a per-lane loop) stops every form above. In the paired form one host wave runs
+        // the whole console wave, so the mask is its own wave's ballot and nothing is exchanged:
+        // exact. Tried here, past every other form, only with `VICTORY_WAVE_PAIRED_MASKS=1`
+        // (off by default: the form doubles each lane's vector work and is new to these programs).
+        if paired_masks_on()
+            && !paired_requested()
+            && !PAIRED_FIRST.get()
+            && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_EXCHANGED)
+        {
+            let again = emit_paired(c, native, p, st);
+            lower::take_needs();
+            lower::take_meets();
+            report("paired, for a lane mask exchanged where not every lane runs", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the
@@ -1237,8 +1320,50 @@ fn emit_program(
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
+    // A linked program has no container: its signatures follow from its
+    // code and the pipeline's state.
+    let (mut inputs, mut outputs) = match &native.io {
+        crate::native::StageIo::Linked(l) => linked::signatures(native.stage, l, p)?,
+        _ => (sig(FourCC::ISG1)?, sig(FourCC::OSG1)?),
+    };
+    if let crate::native::StageIo::Gs(gs) = &native.io {
+        use crate::dxbc::u32_at;
+        if p.geometry.is_none() {
+            return Err(ShaderError::Malformed("geometry ring I/O was not raised"));
+        }
+        let data = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("no geometry PSV0"))?.data;
+        let size = u32_at(data, 0)? as usize;
+        let info = data.get(4..).and_then(|d| d.get(..size))
+            .ok_or(ShaderError::Malformed("truncated geometry PSV0"))?;
+        if info.len() < 28
+            || u32_at(info, 0)? != 3
+            || u32_at(info, 4)? != 5
+            || u32_at(info, 8)? != 1
+            || info[24] != 2
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "native geometry primitive or stream settings" });
+        }
+        if u32::from(u16::from_le_bytes([info[26], info[27]])) != gs.max_vertices {
+            return Err(ShaderError::Malformed("geometry vertex limits disagree"));
+        }
+        let components: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+        if components * gs.max_vertices > 1024
+            || inputs.iter().chain(&outputs).any(|e| {
+                !matches!(e.kind, 0 | 3) || e.half || e.row.is_none_or(|r| r >= 32)
+                || e.col + e.cols > 4
+            })
+            || gs.outputs.iter().any(|o| o.fp16 || o.pack2 || o.usage != crate::native::Usage::Generic)
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "a native geometry signature" });
+        }
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0, 9) => 2,
+                _ => 1,
+            };
+        }
+    }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
@@ -3557,6 +3682,22 @@ mod early_depth_tests {
 
     // v_mov_b32 v0, 1.0; exp mrt0 v0, v0, v0, v0 done vm; s_endpgm
     const COLOR: [u32; 4] = [0x7E00_02F2, 0xF800_180F, 0x0000_0000, 0xBF81_0000];
+
+    /// `VICTORY_NULL_FILL_FOR` names no program unless set, and the fill is scoped to the
+    /// translation it wraps.
+    #[test]
+    fn null_fill_is_off_unless_named_and_scoped() {
+        assert!(!null_fill_names_any());
+        assert!(!null_fill_named("659fe9cae59dbd88"));
+        assert!(!null_fill_on());
+        with_null_fill_named(true, || {
+            assert!(null_fill_on());
+            with_null_fill_named(false, || assert!(!null_fill_on()));
+            assert!(null_fill_on());
+        });
+        assert!(!null_fill_on());
+        assert_eq!(null_fill_value(), 0.5);
+    }
 
     /// By default (`VICTORY_EARLY_DEPTH` and `VICTORY_EARLY_DEPTH_FOR` unset)
     /// no program declares early depth, not even one with the console's bit:
