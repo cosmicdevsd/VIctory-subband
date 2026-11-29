@@ -29,7 +29,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+const LINES: u32 = 10;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -126,43 +126,95 @@ fn scale(height: u32) -> u32 {
     (height / 540).max(1)
 }
 
-/// Whether a dot of the picture of `lines` is white.
-fn lit(lines: &[String], x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
-    };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
-        return false;
-    }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
-        return false;
-    };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+/// The colour a line is written in: the frame rate's and the draws' lines
+/// say at a glance whether things are well (green), so so (yellow) or bad
+/// (red), as the old counter beside the window did; the others are white.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tint {
+    White,
+    Green,
+    Yellow,
+    Red,
 }
 
-/// The bytes of a black and a white pixel of a swap chain's format.
-fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+impl Tint {
+    /// Of a frame rate: 28 and up green, 20 and up yellow, else red.
+    fn of_fps(fps: f64) -> Tint {
+        if fps >= 28.0 {
+            Tint::Green
+        } else if fps >= 20.0 {
+            Tint::Yellow
+        } else {
+            Tint::Red
+        }
+    }
+
+    /// Of the draws a frame: under 3,000 green, under 6,000 yellow, else red.
+    fn of_draws(draws: f64) -> Tint {
+        if draws < 3000.0 {
+            Tint::Green
+        } else if draws < 6000.0 {
+            Tint::Yellow
+        } else {
+            Tint::Red
+        }
+    }
+
+    /// Its red, green and blue, each full or none.
+    fn rgb(self) -> [bool; 3] {
+        match self {
+            Tint::White => [true; 3],
+            Tint::Green => [false, true, false],
+            Tint::Yellow => [true, true, false],
+            Tint::Red => [true, false, false],
+        }
+    }
+}
+
+/// The line a dot of the picture of `lines` is lit by, if it is lit.
+fn lit(lines: &[(String, Tint)], x: u32, y: u32) -> Option<usize> {
+    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
+        return None;
+    };
+    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= COLUMNS {
+        return None;
+    }
+    let line = (y / CELL.1) as usize;
+    let &c = lines.get(line).and_then(|l| l.0.as_bytes().get((x / CELL.0) as usize))?;
+    ((glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0).then_some(line)
+}
+
+/// The bytes of a pixel of a swap chain's format: black, or `tint`.
+fn colour(format: DXGI_FORMAT, tint: Option<Tint>) -> Option<Vec<u8>> {
+    let [r, g, b] = tint.map_or([false; 3], Tint::rgb);
+    let unorm8 = |on: bool| if on { 0xFF } else { 0 };
     Some(match format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
-        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
+        DXGI_FORMAT_R8G8B8A8_UNORM => vec![unorm8(r), unorm8(g), unorm8(b), 0xFF],
+        DXGI_FORMAT_B8G8R8A8_UNORM => vec![unorm8(b), unorm8(g), unorm8(r), 0xFF],
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let ten = |on: bool| if on { 0x3FFu32 } else { 0 };
+            (ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30).to_le_bytes().to_vec()
+        }
         // Halves of 0 and 1.
-        DXGI_FORMAT_R16G16B16A16_FLOAT => [
-            &[0, 0, 0, 0, 0, 0, 0, 0x3C],
-            &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
-        ],
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            let half = |on: bool| if on { [0u8, 0x3C] } else { [0, 0] };
+            [half(r), half(g), half(b), half(true)].concat()
+        }
         _ => return None,
     })
 }
 
 /// The box as rows of `pitch` bytes.
-fn painted(lines: &[String], scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+fn painted(lines: &[(String, Tint)], scale: u32, format: DXGI_FORMAT, pitch: usize) -> Vec<u8> {
     let (width, height) = size(scale);
-    let bytes = colours[0].len();
+    let black = colour(format, None).unwrap_or_default();
+    let inks: Vec<Vec<u8>> = lines.iter().map(|l| colour(format, Some(l.1)).unwrap_or_default()).collect();
+    let bytes = black.len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, x, y))];
+            let colour = lit(lines, x, y).map_or(&black, |line| &inks[line]);
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -218,32 +270,29 @@ impl Counters {
 
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
-fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, cpu: f64, host: &Host) -> Vec<String> {
+fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, cpu: f64, host: &Host) -> Vec<(String, Tint)> {
     use super::machine;
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (working, private) = machine::process_memory();
-    let width = COLUMNS as usize;
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
+    let fps = 1e3 / ms.max(0.001);
+    let white = |text: String| (text, Tint::White);
     vec![
-        format!("FPS {:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}", 1e3 / ms.max(0.001)),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        if cfg!(feature = "diagnostics") {
+        (format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"), Tint::of_fps(fps)),
+        (format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]), Tint::of_draws(c[10])),
+        white(format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3)),
+        white(format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3)),
+        white(if cfg!(feature = "diagnostics") {
             format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
         } else {
             format!("COPY BACK {:.1} MS", c[5] / 1e3)
-        },
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!("GAME CPU {cpu:.0}% OF {} THREADS", machine::threads()),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
-        String::new(),
-        machine::fit(&format!("CPU {}", machine::cpu_name()), width),
-        machine::fit(&format!("GPU {}", host.adapter_name().unwrap_or_default()), width),
-        format!("MEMORY {:.1} GB  CARD {:.1} GB", gb(machine::total_memory()), gb(host.adapter_memory().unwrap_or(0))),
+        }),
+        white(format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6)),
+        white(format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working))),
+        white(format!("GAME CPU {cpu:.0}% OF {} THREADS", machine::threads())),
+        white(format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared))),
+        white(format!("THIS PANEL {:.0} US A FRAME", cost)),
     ]
 }
 
@@ -266,7 +315,7 @@ unsafe impl Send for Buffers {}
 impl Buffers {
     fn new(host: &Host, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
         let (width, height) = size(scale);
-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
+        let pitch = (width * colour(format, None)?.len() as u32).next_multiple_of(256);
         let bytes = u64::from(pitch) * u64::from(height);
         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
         let heap = D3D12_HEAP_PROPERTIES {
@@ -293,9 +342,11 @@ impl Buffers {
         Some(Buffers { format, scale, pitch, uploads, card: card?, turn: 0, fresh: false })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else { return };
-        let picture = painted(lines, self.scale, colours, self.pitch as usize);
+    fn write(&mut self, lines: &[(String, Tint)]) {
+        if colour(self.format, None).is_none() {
+            return;
+        }
+        let picture = painted(lines, self.scale, self.format, self.pitch as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
         unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
@@ -312,7 +363,7 @@ pub(super) struct Panel {
     /// What this took since the last text.
     cost: Duration,
     before: Counters,
-    lines: Vec<String>,
+    lines: Vec<(String, Tint)>,
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
@@ -470,24 +521,40 @@ mod tests {
 
     #[test]
     fn a_box_is_painted() {
-        let lines = vec!["I".to_owned(), " i".to_owned()];
+        let lines = vec![("I".to_owned(), Tint::White), (" i".to_owned(), Tint::Green)];
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let black = colour(format, None).unwrap();
+        let white = colour(format, Some(Tint::White)).unwrap();
+        let green = colour(format, Some(Tint::Green)).unwrap();
         for scale in [1, 2, 4] {
             let (width, height) = size(scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;
-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, scale, colours, pitch);
+            let picture = painted(&lines, scale, format, pitch);
             assert_eq!(picture.len(), pitch * height as usize);
             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
             // The rim is black, the first letter's top row lit in its middle.
-            assert_eq!(at(0, 0), colours[0]);
-            assert_eq!(at((RIM + 2) * scale, RIM * scale), colours[1]);
-            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), colours[1]);
-            assert_eq!(at(RIM * scale, RIM * scale), colours[0]);
-            // Small letters are shown as capitals, a line and a cell on.
-            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);
+            assert_eq!(at(0, 0), &black[..]);
+            assert_eq!(at((RIM + 2) * scale, RIM * scale), &white[..]);
+            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), &white[..]);
+            assert_eq!(at(RIM * scale, RIM * scale), &black[..]);
+            // Small letters are shown as capitals, a line and a cell on, in that line's colour.
+            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), &green[..]);
             // Nothing past a line's end.
-            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
+            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), &black[..]);
         }
+    }
+
+    #[test]
+    fn the_frame_rate_and_the_draws_are_tinted_by_how_they_fare() {
+        assert_eq!(Tint::of_fps(30.0), Tint::Green);
+        assert_eq!(Tint::of_fps(24.0), Tint::Yellow);
+        assert_eq!(Tint::of_fps(12.0), Tint::Red);
+        assert_eq!(Tint::of_draws(1200.0), Tint::Green);
+        assert_eq!(Tint::of_draws(4500.0), Tint::Yellow);
+        assert_eq!(Tint::of_draws(8200.0), Tint::Red);
+        // Blue and red swap places between the two byte orders.
+        assert_eq!(colour(DXGI_FORMAT_R8G8B8A8_UNORM, Some(Tint::Red)).unwrap(), vec![0xFF, 0, 0, 0xFF]);
+        assert_eq!(colour(DXGI_FORMAT_B8G8R8A8_UNORM, Some(Tint::Red)).unwrap(), vec![0, 0, 0xFF, 0xFF]);
     }
 
     #[test]

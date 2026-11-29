@@ -12009,21 +12009,6 @@ impl Host {
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
-    /// The card's name, as its driver gives it.
-    pub(crate) fn adapter_name(&self) -> Option<String> {
-        // SAFETY: a plain query that fills our structure.
-        let desc = unsafe { self.adapter.as_ref()?.GetDesc1().ok()? };
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some(String::from_utf16_lossy(&desc.Description[..len]))
-    }
-
-    /// The card's own memory in bytes.
-    pub(crate) fn adapter_memory(&self) -> Option<u64> {
-        // SAFETY: a plain query that fills our structure.
-        let desc = unsafe { self.adapter.as_ref()?.GetDesc1().ok()? };
-        Some(desc.DedicatedVideoMemory as u64)
-    }
-
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
