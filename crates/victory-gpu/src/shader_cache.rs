@@ -103,6 +103,7 @@ fn build() -> [u8; 32] {
             "VICTORY_HELPER_OWN",
             "VICTORY_QUAD_BROADCAST_GUARD",
             "VICTORY_SWIZZLE_INACTIVE_ZERO",
+            "VICTORY_IMAGE_QUERY_EXTENT_ZERO",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
             "VICTORY_STRICT_JOINS",

@@ -1422,6 +1422,13 @@ fn swizzle_inactive_zero_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SWIZZLE_INACTIVE_ZERO").is_some_and(|v| v == "1"))
 }
 
+/// Whether image dimension queries give zero for unused non-cube extents,
+/// as RDNA2 does.
+fn image_query_extent_zero_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_IMAGE_QUERY_EXTENT_ZERO").is_some_and(|v| v == "1"))
+}
+
 /// Where a program's constant table starts in its code: where its instructions end,
 /// unless a load at a fixed offset reads below that (then at `lowest`, the lowest offset
 /// any load or descriptor names). The program's constants follow its instructions, and a
@@ -11826,8 +11833,7 @@ impl<'a> Lower<'a> {
         };
         if op == 72 {
             // Width, height, depth or layers, levels (per dmask) of the level
-            // in the first address: DXIL's dimensions; a channel DXIL leaves
-            // out reads 1 (UAVs: one level).
+            // in the first address. A UAV always reports one level.
             let h = self.handle(site, src, false, props)?;
             let mip = if uav {
                 self.s.m.undef(self.s.t.i32)
@@ -11840,6 +11846,7 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
             let one = self.s.m.i32(1);
+            let missing_extent = self.s.m.i32(u32::from(kind == 5 || !image_query_extent_zero_on()));
             let present = match kind {
                 1 => [true, false, false, true],
                 2 | 5 | 6 => [true, true, false, true],
@@ -11849,8 +11856,10 @@ impl<'a> Lower<'a> {
                 return Err("an image result");
             };
             for (k, ch) in (0..4u32).filter(|ch| dmask >> ch & 1 != 0).enumerate() {
-                let x = if ch == 3 && uav || !present[ch as usize] {
+                let x = if ch == 3 && uav {
                     one
+                } else if !present[ch as usize] {
+                    missing_extent
                 } else {
                     self.s.m.extract(c, d, ch)
                 };
