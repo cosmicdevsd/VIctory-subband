@@ -259,6 +259,17 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize, gdk_layout: bool) -> MipOu
         slice_depth: l.block[2],
         ..MipOut::default()
     };
+    if gdk_layout
+        && matches!(
+            l.desc.swizzle,
+            Swizzle::SW_64KB_Z_X | Swizzle::SW_64KB_S_X
+                | Swizzle::SW_64KB_D_X | Swizzle::SW_64KB_R_X
+        )
+    {
+        // Scarlett's 64 KiB XOR modes rotate by one bank bit per slice.
+        // Smaller blocks and the 64 KiB _T modes leave these fields empty.
+        out.bank_rotation = [32 << 10; 2];
+    }
     let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
     let depth = u64::from(if three_d { m.depth_pitch } else { 1 });
     match m.tail {
@@ -681,6 +692,19 @@ mod tests {
         let l = gdk_layout(&d);
         let m = &l.plane[0].mips[4];
         assert_eq!((m.in_tail, m.swizzle, m.offset, m.tail_position), (1, 5, 2048, 32));
+    }
+
+    #[test]
+    fn scarlett_64kb_xor_mips_report_bank_rotation() {
+        let d = desc(257, 129, 9, 61, 0x119);
+        let l = gdk_layout(&d);
+        assert_eq!(l.plane[0].mips[0].bank_rotation, [32768, 32768]);
+        assert_eq!(l.plane[0].mips[8].bank_rotation, [32768, 32768]);
+        for layout in [0x111, 0x115] {
+            let l = gdk_layout(&ResourceDesc { layout, ..d });
+            assert_eq!(l.plane[0].mips[0].bank_rotation, [0, 0]);
+            assert_eq!(l.plane[0].mips[8].bank_rotation, [0, 0]);
+        }
     }
 
     /// Element offsets: linear rows of 1 KiB (128 elements), 0 outside.
