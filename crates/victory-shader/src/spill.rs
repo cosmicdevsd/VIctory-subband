@@ -30,6 +30,9 @@ const FIRST: u32 = 16;
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
+    if let StageIo::Gs(io) = &native.io {
+        crate::geometry::raise(&mut p, io)?;
+    }
     crate::linked::fetch(&mut p, native)?;
     Ok(p)
 }
