@@ -1416,6 +1416,12 @@ fn quad_broadcast_guard_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_BROADCAST_GUARD").is_some_and(|v| v == "1"))
 }
 
+/// A native compute swizzle reads zero from an inactive source lane.
+fn swizzle_inactive_zero_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWIZZLE_INACTIVE_ZERO").is_some_and(|v| v == "1"))
+}
+
 /// Where a program's constant table starts in its code: where its instructions end,
 /// unless a load at a fixed offset reads below that (then at `lowest`, the lowest offset
 /// any load or descriptor names). The program's constants follow its instructions, and a
@@ -5614,6 +5620,22 @@ impl<'a> Lower<'a> {
         )
     }
 
+    /// Reads only from a source that is present on the host and in EXEC.
+    /// DXIL leaves an inactive read undefined, so use this lane for the
+    /// unused read and then supply the zero the console returns.
+    fn read_active_lane(&mut self, x: V, src: V, lane: V, guard: Option<V>) -> V {
+        let c = self.cur;
+        let exec = guard.unwrap_or_else(|| self.s.m.bool(true));
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![self.s.t.i32; 4]);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[exec]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        let active = self.lane_bit_of(c, src, lo, hi);
+        let safe = self.s.m.select(c, active, src, lane);
+        let read = self.read_lane(x, safe);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, active, read, zero)
+    }
+
     /// The float value of a register value.
     fn float_of(&mut self, v: Value) -> Result<V, Why> {
         if let Some(&f) = self.floats.get(&v) {
@@ -5702,6 +5724,8 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
                 self.quad_read(x, lanes)
+            } else if self.s.threads.is_some() && self.exchange.is_none() && swizzle_inactive_zero_on() {
+                self.read_active_lane(x, src, lane, guard)
             } else {
                 self.read_lane(x, src)
             };
