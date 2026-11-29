@@ -86,11 +86,12 @@ function Get-PlayScriptSettings {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Get-PlayScriptPath), [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { throw "scripts/play.ps1 does not parse: $($errors[0].Message)" }
     $settings = [ordered]@{}
-    # MouseKeyboard sets up the player's bindings file at run time.
+    # MouseKeyboard sets up the player's bindings file at run time; Rtx3080 is
+    # the launcher's rtx_3080 option, whose switches come from options.json.
     $switches = @{
         RayTracing = [bool]$RayTracing; Safe = [bool]$Safe
         LowVram = [bool]$LowVram; LowRam = [bool]$LowRam; InPlace = [bool]$InPlace
-        MouseKeyboard = $false
+        MouseKeyboard = $false; Rtx3080 = $false
     }
     Invoke-PlayScriptStatements -Statements $ast.EndBlock.Statements -Switches $switches -Settings $settings
     if ($settings.Count -eq 0) { throw 'scripts/play.ps1: no $settings found' }

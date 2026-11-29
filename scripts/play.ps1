@@ -10,6 +10,9 @@
 #               1 GB of title buffers on the card, textures one mip level down, 256 lists in
 #               flight (the pause menu ran out of card memory at 1080p). Warm the pipelines first.
 # -LowRam       for 16 GB PCs: smaller windows of title memory, no breadcrumbs (untested)
+# -Rtx3080      for 10 GB cards (RTX 3080): the launcher's Series X profile (its switches are read
+#               from scripts\launcher\options.json), composed at 2560x1440 with the scene at 0.75
+#               (untested on a 3080; -More @{VICTORY_RENDER_SCALE='0.5'} if the card runs out)
 # -InPlace      the card reads title memory in place, no PC copies (untested; try with -LowRam)
 # -MouseKeyboard  mouse and keyboard drive the pad (WASD, the mouse for the camera); the keys are in
 #               %LOCALAPPDATA%\victory\bindings.ini, copied from the repository's bindings.ini the first time
@@ -25,6 +28,7 @@ param(
     [switch]$LowVram,
     [switch]$LowRam,
     [switch]$InPlace,
+    [switch]$Rtx3080,
     [switch]$MouseKeyboard,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
@@ -90,6 +94,14 @@ if ($InPlace) {
     # The card reads title memory where it is, no PC copy of its windows (up to ~3.7 GB less on
     # 16 GB, untested). The probe says in the log whether the driver takes it.
     $settings.VICTORY_INPLACE_PROBE = '1'; $settings.VICTORY_INPLACE = '1'
+}
+if ($Rtx3080) {
+    # The Series X profile's switches as the launcher sets them; an empty one is left out.
+    $Console = 'series-x'
+    $sx = ((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'launcher\options.json') | ConvertFrom-Json).options | Where-Object id -eq 'profile').values | Where-Object value -eq 'series-x'
+    foreach ($p in $sx.effect.env.PSObject.Properties) { if ("$($p.Value)" -eq '') { $settings.Remove($p.Name) } else { $settings[$p.Name] = "$($p.Value)" } }
+    # The 10 GB card's own: composed at the 1440p monitor's size, the scene at three quarters.
+    $settings.VICTORY_COMPOSE_SIZE = '2560x1440'; $settings.VICTORY_RENDER_SCALE = '0.75'
 }
 if ($MouseKeyboard) {
     # The player's own copy of the key bindings, made from the repository's the first time.

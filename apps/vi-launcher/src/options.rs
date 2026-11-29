@@ -357,6 +357,7 @@ mod tests {
                 "if ($LowVram) {" => Some("low_vram"),
                 "if ($LowRam) {" => Some("low_ram"),
                 "if ($InPlace) {" => Some("in_place"),
+                "if ($Rtx3080) {" => Some("rtx_3080"),
                 // The frame rate choice supplies these separately.
                 "if ($PSBoundParameters.ContainsKey('Fps')) {" => None,
                 "}" => Some(""),
@@ -404,5 +405,23 @@ mod tests {
             set(&mut saved, id, Value::Bool(false));
             assert_eq!(run(&saved, &[], ""), defaults, "{id}");
         }
+
+        // The 3080 profile: the Series X profile's switches, then its own two.
+        let opt = catalog().options.iter().find(|o| o.id == "rtx_3080").unwrap();
+        assert_eq!((opt.kind, opt.group.as_str(), opt.main, &opt.default), (Kind::Toggle, "memory", false, &Value::Bool(false)));
+        let switches = found.remove("rtx_3080").unwrap();
+        assert_eq!(opt.on.env, switches);
+        let mut saved = Map::new();
+        set(&mut saved, "profile", Value::String("series-x".into()));
+        let series_x = run(&saved, &[], "");
+        set(&mut saved, "profile", Value::String("series-s".into()));
+        set(&mut saved, "rtx_3080", Value::Bool(true));
+        let enabled = run(&saved, &[], "");
+        let mut expected = series_x;
+        expected.env.extend(switches);
+        assert_eq!(enabled, expected);
+        // Another profile turns it off.
+        set(&mut saved, "profile", Value::String("series-s".into()));
+        assert_eq!(saved["rtx_3080"], Value::Bool(false));
     }
 }

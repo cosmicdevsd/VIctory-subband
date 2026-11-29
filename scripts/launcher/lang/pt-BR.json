@@ -123,6 +123,8 @@
   "option.low_ram.hint": "Usa janelas de memória e caches menores para poupar RAM",
   "option.in_place.label": "Memória do jogo na placa (experimental)",
   "option.in_place.hint": "A placa lê a memória do jogo diretamente para poupar RAM",
+  "option.rtx_3080.label": "RTX 3080 10 GB (Series X, 1440p)",
+  "option.rtx_3080.hint": "Perfil Series X composto em 2560x1440 com a cena a três quartos do tamanho, para placas de 10 GB",
 
   "option.build.label": "Build",
   "option.build.hint": "A build normal, ou a com diagnóstico",

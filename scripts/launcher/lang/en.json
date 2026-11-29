@@ -123,6 +123,8 @@
   "option.low_ram.hint": "Uses smaller memory windows and caches to save RAM",
   "option.in_place.label": "Game memory read in place (experimental)",
   "option.in_place.hint": "Lets the graphics card read game memory directly to save RAM",
+  "option.rtx_3080.label": "RTX 3080 10 GB (Series X, 1440p)",
+  "option.rtx_3080.hint": "Series X profile composed at 2560x1440 with the scene at three quarters size, for 10 GB cards",
 
   "option.build.label": "Build",
   "option.build.hint": "The normal build, or the one with diagnostics",

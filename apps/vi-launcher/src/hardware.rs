@@ -21,6 +21,7 @@ pub fn memory_profile_recommended(id: &str) -> bool {
     match id {
         "low_vram" => vram().is_some_and(|bytes| bytes <= 6 * GIB),
         "low_ram" => ram().is_some_and(|bytes| bytes <= 16 * GIB),
+        "rtx_3080" => vram().is_some_and(|bytes| (9 * GIB + GIB / 2..=10 * GIB + GIB / 2).contains(&bytes)),
         _ => false,
     }
 }

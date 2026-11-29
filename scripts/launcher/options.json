@@ -263,6 +263,21 @@
       "off": {}
     },
     {
+      "id": "rtx_3080",
+      "kind": "toggle",
+      "group": "memory",
+      "main": false,
+      "available": true,
+      "note": "untested on a 3080: drop VICTORY_RENDER_SCALE to 0.5 if the card runs out of memory",
+      "default": false,
+      "requires": { "option": "profile", "value": "series-x" },
+      "on": { "env": {
+        "VICTORY_COMPOSE_SIZE": "2560x1440",
+        "VICTORY_RENDER_SCALE": "0.75"
+      } },
+      "off": {}
+    },
+    {
       "id": "build",
       "kind": "choice",
       "group": "diagnostics",
