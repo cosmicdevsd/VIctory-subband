@@ -3699,10 +3699,24 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    if let Some(pipes) = crate::console::current().xor_pipes() {
+        const R32_FLOAT: u32 = 41;
+        let field = texture::LayoutField::parse(r.desc.layout)?;
+        if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) && field.bank_rotation == 0 {
+            plane.layout.configure_render_xor(pipes);
+        }
+        if !plane.layout.addressable() {
+            // A GPU copy cannot yield CPU-visible data without the console layout.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(width = r.desc.width, height = r.desc.height,
+                format = r.desc.format, swizzle = plane.layout.desc.swizzle.0,
+                "a texture selected for readback has no console address equation here"));
+            return None;
+        }
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description

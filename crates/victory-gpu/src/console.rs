@@ -13,6 +13,16 @@ pub enum Console {
 }
 
 impl Console {
+    /// The console's pipe and packer configuration when XOR addressing is
+    /// requested. The equations differ between Series S and Series X.
+    pub fn xor_pipes(self) -> Option<victory_formats::texture::PipeConfig> {
+        use victory_formats::texture::PipeConfig;
+        crate::shader_cache::texture_xor_on().then_some(match self {
+            Self::SeriesX => PipeConfig::Pipes32Packers8,
+            Self::SeriesS => PipeConfig::Pipes8Packers4,
+        })
+    }
+
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
     /// advanced configuration; Series S has one range, counted as standard
     /// (7,776 MiB, the published console-mode figure).
