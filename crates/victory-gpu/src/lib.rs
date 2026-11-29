@@ -102,6 +102,8 @@ mod ab;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod texmod;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod twin;
