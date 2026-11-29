@@ -1093,6 +1093,9 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        if crate::dxr::enabled() {
+            crate::dxr::log_tier(&device);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -11182,6 +11185,8 @@ impl Meter {
             RESIDENT[1].load(Ordering::Relaxed),
             MAPPED[1].load(Ordering::Relaxed),
         ]);
+        crate::rtcalls::frame();
+        crate::dxr::frame();
         mesh_dip_check();
         #[cfg(feature = "diagnostics")]
         {
@@ -11341,6 +11346,8 @@ impl Meter {
                 crate::draw::HEAP_TEXTURES_QUEUE[5].load(Ordering::Relaxed),
             );
             self.logged = std::time::Instant::now();
+            crate::rtcalls::line();
+            crate::dxr::line();
             crate::ram::tick();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
@@ -12091,6 +12098,12 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// Ticks per second of the queue's timestamps (0 if it does not say).
+    pub(crate) fn timestamp_frequency(&self) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does

@@ -96,6 +96,7 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod rayquery;
 mod rect;
 mod sampler;
 mod shader;
@@ -114,6 +115,7 @@ mod waterfall_tests;
 mod wave64_tests;
 mod wave;
 mod water_tile_slots;
+pub mod walk;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -122,10 +124,16 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask};
+pub use rayquery::{
+    COMMITTED_NOTHING, COMMITTED_TRIANGLE_HIT, PROBE_GROUP, PROBE_HIT_DWORDS, PROBE_HITS, PROBE_RAY_DWORDS, PROBE_RAYS,
+    PROBE_STRUCTURE, ray_query_probe,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES_OFFSET, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
+    SLOT_STRIDES_COUNT, SLOT_STRUCTURE, SLOT_VIEW_ADDRESSES_OFFSET, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_STRUCTURE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -777,7 +785,52 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 /// Emits a program whose earlier stages already ran.
+///
+/// The walks of the title's ray-tracing structure that `VICTORY_RT_QUERY`
+/// names ([`walk::families`]) come out of the program first
+/// ([`walk::take_out`]): every form below, and the choice among them, is
+/// then made on the program without them, as the native design's critic
+/// asks (item 8). A walk is what keeps some wave64 ray programs in a costly
+/// or approximate form, which the program without it may not need. A
+/// program that does not get through its earlier stages, or is refused,
+/// without its walks is emitted as it is. Off by default: nothing here then
+/// changes a translation.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    if let Some((q, queries)) = walk::take_out(native, p, st) {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let n = queries.len();
+        let again = structure::structure(&q).and_then(|qst| {
+            let qres = resource::track(&q, &native.layout, native.stage, Some(&qst))?;
+            let qio = io::raise(&q, native)?;
+            walk::with_queries(queries, || emit_with_wide_fallback(c, native, &q, &qst, &qio, &qres))
+        });
+        match again {
+            Ok(shader) => {
+                if why {
+                    eprintln!("RT-QUERY {n} walks made host ray queries");
+                }
+                return Ok(shader);
+            }
+            Err(e) => {
+                if why {
+                    eprintln!("RT-QUERY {n} walks taken out, then refused ({e}): the program as it is");
+                }
+            }
+        }
+    }
+    emit_with_wide_fallback(c, native, p, st, io, res)
+}
+
+/// The forms of the given program, including the wave-wide retry when the
+/// other forms still need a console wave.
+fn emit_with_wide_fallback(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,

@@ -177,10 +177,10 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     crate::copystat::recorded(started);
 }
 
-/// Work of ours at a place in a title list (DLSS in place of the title's
-/// FidelityFX upscaling, `crate::streamline`): it is given the host list
-/// there and says whether it recorded into it; if it did, what the title set
-/// is set again before the title's next draw or dispatch.
+/// Work of ours at a place in a title list (DLSS, `crate::streamline`, or
+/// building the host's ray-tracing structures, `crate::dxr`): it is given
+/// the host list there and says whether it recorded into it; if it did,
+/// what the title set is set again before the title's next draw or dispatch.
 #[cfg(windows)]
 pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
 
@@ -207,7 +207,13 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
     with_state(this, |host, state| {
-        if work(host) {
+        // A later dispatch can read a structure built earlier in this recording.
+        let recorded = if crate::dxr::native_on() {
+            crate::dxr::in_recording(state.structures_mark(), || work(host))
+        } else {
+            work(host)
+        };
+        if recorded {
             state.replay(host);
         }
     });
