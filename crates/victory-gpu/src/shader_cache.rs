@@ -52,12 +52,6 @@ fn mix_switch(
     bytes.push(0);
 }
 
-/// The opt-in console pipe addressing used by texture layout consumers.
-pub(crate) fn texture_xor_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_XOR").is_some_and(|v| v == "1"))
-}
-
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -134,10 +128,11 @@ fn build() -> [u8; 32] {
             "VICTORY_HALVES_LANE",
             // Whether the water light's tile lists take a slot a lane on 32-lane hosts.
             "VICTORY_WATER_TILE_SLOTS",
-            "VICTORY_TEXTURE_XOR",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
+        // Include the effective `VICTORY_TEXTURE_XOR` setting used by texture layout consumers.
+        bytes.push(u8::from(crate::console::texture_xor_on()));
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes

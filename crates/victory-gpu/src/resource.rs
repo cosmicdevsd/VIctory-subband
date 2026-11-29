@@ -3688,7 +3688,8 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// a buffer or a texture with planes. XOR addressing assumes a contiguous
+/// block-aligned allocation and no explicit bank rotation in the layout field.
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -3702,10 +3703,11 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
     let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
     let at = r.data() as usize;
     if let Some(pipes) = crate::console::current().xor_pipes() {
-        const R32_FLOAT: u32 = 41;
         let field = texture::LayoutField::parse(r.desc.layout)?;
-        if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) && field.bank_rotation == 0 {
-            plane.layout.configure_render_xor(pipes);
+        if !field.reserved() && at.is_multiple_of(plane.layout.alignment as usize)
+            && field.bank_rotation == 0
+        {
+            plane.layout.configure_xor(pipes);
         }
         if !plane.layout.addressable() {
             // A GPU copy cannot yield CPU-visible data without the console layout.

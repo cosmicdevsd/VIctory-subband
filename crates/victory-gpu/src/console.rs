@@ -17,7 +17,7 @@ impl Console {
     /// requested. The equations differ between Series S and Series X.
     pub fn xor_pipes(self) -> Option<victory_formats::texture::PipeConfig> {
         use victory_formats::texture::PipeConfig;
-        crate::shader_cache::texture_xor_on().then_some(match self {
+        texture_xor_on().then_some(match self {
             Self::SeriesX => PipeConfig::Pipes32Packers8,
             Self::SeriesS => PipeConfig::Pipes8Packers4,
         })
@@ -42,6 +42,12 @@ impl Console {
             Console::SeriesS => "Xbox Series S",
         }
     }
+}
+
+/// The opt-in console pipe addressing used by texture layout consumers.
+pub(crate) fn texture_xor_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_XOR").is_some_and(|v| v == "1"))
 }
 
 static SERIES_S: AtomicBool = AtomicBool::new(false);

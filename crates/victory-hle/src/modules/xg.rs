@@ -10,8 +10,9 @@
 //! (0x28), texel offset (0x30) and "is tiled" (0x60) answer from the layout;
 //! the others (texel coordinate, view descriptor, swizzle pattern) log and
 //! fail. A layout field of 2 or 3 makes a reserved texture in the 64 KiB
-//! `_T` mode, whose sizes and offsets are served but whose copies are not
-//! (the XOR modes have no addressing here).
+//! `_T` mode. Reserved resources report sizes and offsets. With
+//! `VICTORY_TEXTURE_XOR=1`, committed textures with supported XOR layouts
+//! can also report texel offsets and copy subresources.
 #![allow(non_snake_case)]
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -189,7 +190,7 @@ fn create_texture_computer(desc: *const ResourceDesc, out: *mut This, gdk_layout
             "texture layout with a bank rotation: laid out as without",
         );
     }
-    if texture.planes[0].layout.desc.swizzle.xor() {
+    if texture.planes.iter().any(|p| p.layout.desc.swizzle.xor() && !p.layout.addressable()) {
         say_once(
             &NOT_DRAWN,
             &desc,
@@ -219,7 +220,7 @@ fn texture(desc: &ResourceDesc) -> Option<(Texture, LayoutField)> {
         desc.flags & ALLOW_DEPTH_STENCIL != 0,
         desc.flags & ALLOW_RENDER_TARGET != 0,
     )?;
-    let texture = Texture::new(&TextureDesc {
+    let mut texture = Texture::new(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -230,6 +231,14 @@ fn texture(desc: &ResourceDesc) -> Option<(Texture, LayoutField)> {
         swizzle,
     })
     .ok()?;
+    // The equations assume a block-aligned base and contiguous storage.
+    if !field.reserved() && field.bank_rotation == 0
+        && let Some(pipes) = crate::console::current().xor_pipes()
+    {
+        for plane in &mut texture.planes {
+            plane.layout.configure_xor(pipes);
+        }
+    }
     // The layout struct has room for 15 mips.
     (texture.planes[0].layout.mips.len() <= MIPS).then_some((texture, field))
 }
@@ -840,6 +849,21 @@ mod tests {
     }
 
     #[test]
+    fn xor_element_offsets_use_the_console_pipes() {
+        use victory_formats::texture::PipeConfig;
+        let expected = match crate::console::current().xor_pipes() {
+            Some(PipeConfig::Pipes8Packers4) => 0x800,
+            Some(PipeConfig::Pipes32Packers8) => 0x2000,
+            None => 0,
+        };
+        for (layout, expected) in [(0x11b, expected), (0x111b, 0)] {
+            let c = create(&desc(256, 256, 1, 41, layout));
+            assert_eq!(element_offset(c, 0, 0, 8, 0, 0, 0, std::ptr::null_mut()), expected);
+            release(c);
+        }
+    }
+
+    #[test]
     fn suggestions_follow_the_use() {
         let mut out = 0;
         let mut d = desc(256, 256, 1, 98, 0);
@@ -1058,7 +1082,7 @@ mod tests {
         assert!(l.plane[0].tail_mips > 0);
         type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
         let into: Into = slot(c, 8);
-        let (mut tiled_bytes, linear) = (vec![0u8; l.size as usize], vec![0u8; 1024]);
+        let (mut tiled_bytes, linear) = (vec![0u8; l.size as usize], vec![0u8; 256 * 1024]);
         assert_eq!(
             into(c, tiled_bytes.as_mut_ptr(), 0, 0, linear.as_ptr(), 1024, 0),
             E_NOTIMPL
