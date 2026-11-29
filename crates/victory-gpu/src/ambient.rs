@@ -54,6 +54,8 @@
 //! runs ([`tuned`]).
 //! `VICTORY_AMBIENT_DROP_VIOLET=1` drops the violet leftovers of other memory
 //! in the title's light before the raise keeps it ([`drop_violet`]).
+//! `VICTORY_AMBIENT_SCRUB=0` keeps NaNs, infinities and negatives in the
+//! raise ([`scrub`]).
 
 use std::sync::{Mutex, OnceLock};
 
@@ -678,6 +680,17 @@ fn parse_air_soft(set: &str) -> bool {
 fn drop_violet() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
     *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_DROP_VIOLET").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the raise gives no light for a probe the resolve left as a NaN,
+/// an infinity or below zero, and drops such a value the title left in the
+/// light image (`VICTORY_AMBIENT_SCRUB=0`: kept, as before). A NaN passes
+/// every bound the raise puts on it (comparisons with it fail) and reaches
+/// the light image as itself, a speck the title's later passes smear. From
+/// tn1 e1681b6c2.
+fn scrub() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SCRUB").is_none_or(|v| v != "0"))
 }
 
 /// `VICTORY_AMBIENT_EDGE=<pixels>` (1-16): where the stencil plane's marking
@@ -1328,6 +1341,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * share_of_estimate * open;
+#if SCRUB
+    // (VICTORY_AMBIENT_SCRUB) A probe the resolve left as a NaN, an infinity
+    // or below zero gives no light rather than passing the floor's
+    // comparison (which a NaN fails) and the max below.
+    if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0)) found = 0.0;
+#endif
     // Never under the least light asked for (estimate:<share>:<least>).
     float3 floor_light = float3(1.0, 0.98, 0.94) * least_light * open * key_here;
     // (VICTORY_AMBIENT_OUTSIDE) Outside rooms the constant's share of the
@@ -1339,6 +1358,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     float3 was = unpack(light[p]);
+#if SCRUB
+    if (any(isnan(was)) || any(isinf(was)) || any(was < 0.0)) was = 0.0;
+#endif
     // (VICTORY_AMBIENT_DROP_VIOLET) Leftovers of other memory: magenta (green
     // far under red and blue), and the bluer kind the first leaves as a faint
     // violet (blue over 2.5x green and over red). The bound below weighs blue
@@ -1388,6 +1410,12 @@ const CELL_BYTES: u64 = (2 * CELLS + 7) * 16;
 const WORDS: usize = 36;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
+/// [`SOURCE`] with the pass `part` and what [`scrub`] chose defined ahead of
+/// it.
+fn source(part: &str) -> String {
+    format!("#define {part}\n#define SCRUB {}\n{SOURCE}", u8::from(scrub()))
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
@@ -1413,7 +1441,7 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&source(part), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -2061,7 +2089,7 @@ mod tests {
             ("UNSHADOW", "unshadow"),
         ];
         for (part, entry) in passes {
-            let source = format!("#define {part}\n{SOURCE}");
+            let source = source(part);
             let entry_z = format!("{entry}\0");
             let code = crate::host::compile(&source, windows::core::PCSTR(entry_z.as_ptr()), s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{part} {entry}: {e}"));
