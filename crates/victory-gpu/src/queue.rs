@@ -1307,6 +1307,10 @@ extern "system" fn copy_page_mappings(
     if !in_order() {
         crate::host::land_before_remap(&gathered);
     }
+    #[cfg(windows)]
+    let _ring = crate::ring_writes::look("a page-mapping copy", || {
+        gathered.iter().map(|&(to, _, len)| (to as usize, len as usize)).collect()
+    });
     match crate::resource::many_page_mapper() {
         Some(many) => ok &= many(&gathered),
         None => ok &= gathered.iter().fold(true, |ok, &(to, from, len)| map(to, from, len) && ok),
