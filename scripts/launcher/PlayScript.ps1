@@ -53,6 +53,9 @@ function Invoke-PlayScriptStatements {
         if ($s -is [System.Management.Automation.Language.IfStatementAst]) {
             $taken = $false
             foreach ($clause in $s.Clauses) {
+                # The launcher passes its frame timing through -More. It
+                # never binds -Fps, so this optional branch stays off.
+                if ($clause.Item1.Extent.Text -ceq '$PSBoundParameters.ContainsKey(''Fps'')') { continue }
                 $condition = $clause.Item1.GetPureExpression()
                 if (($condition -isnot [System.Management.Automation.Language.VariableExpressionAst]) -or
                     (-not $Switches.ContainsKey($condition.VariablePath.UserPath))) {
