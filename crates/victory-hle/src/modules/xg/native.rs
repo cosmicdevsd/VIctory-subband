@@ -14,6 +14,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
+use crate::console::{self, Console};
+
 /// The module handle as an integer so the process-wide cache can share it.
 pub(crate) struct Library(usize);
 
@@ -33,15 +35,19 @@ impl Library {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the library is loaded and this named export has the GDK's
-        // signature. Select Series X before exposing any functions to the title.
+        // signature. Set the console before exposing any functions to the title.
         unsafe {
             if let Some(set_hardware) =
                 GetProcAddress(module, c"XGSetHardwareVersion".as_ptr().cast())
             {
                 let set_hardware: unsafe extern "system" fn(u32) =
                     std::mem::transmute(set_hardware);
+                const SCARLETT_LOCKHART: u32 = 4;
                 const SCARLETT_ANACONDA: u32 = 5;
-                set_hardware(SCARLETT_ANACONDA);
+                set_hardware(match console::current() {
+                    Console::SeriesX => SCARLETT_ANACONDA,
+                    Console::SeriesS => SCARLETT_LOCKHART,
+                });
             }
         }
         Ok(Self(module as usize))
