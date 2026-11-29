@@ -1,7 +1,7 @@
 //! Native GFX10 programs that the console compiler stores in a `DXIL` part.
 //!
 //! An `XDAT` index after the program header lists blobs stored around the
-//! bitcode; one or more of them hold native programs, zlib-packed (a vertex
+//! bitcode; one or more of them hold native programs (a vertex
 //! shader can carry two: compiled for use with and without a geometry
 //! shader). Layout as observed in shipped titles (index offsets are relative
 //! to the part data):
@@ -9,9 +9,10 @@
 //! ```text
 //! +0x18 "XDAT"  u32 entry count, u32 (0x24 seen), then per entry:
 //!               u32 kind, u32 offset, u32 size
+//! kind 0x0c     uncompressed FSSM blob
 //! kind 0x0d     "XBCH" u32 version (3), u64 packed size, u64 unpacked size,
 //!               zlib stream
-//! unpacked      "FSSM" u32 version (0x101), u64 payload size, payload
+//! FSSM blob     "FSSM" u32 version (0x101), u64 payload size, payload
 //! payload +0x00 u64 graphics slot count (6)
 //!         +0x08 u64 record offsets: LS HS ES GS VS PS (0x08..0x30),
 //!               mesh 0x48, compute 0x60; unused ones are 0xDEADBEEF_DEADBEEF
@@ -57,11 +58,13 @@
 //!     E+0x448 u16 thread-group size in lanes, u16 maximum vertices,
 //!             u16 maximum primitives, u8 user SGPRs, u8 output topology
 //!             (2 triangles); code follows at E+0x45c
+//! GS  E+0x150 outputs as VS, E+0x210 count; E+0x280 instance count,
+//!             E+0x284 maximum vertices, E+0x28c output vertex stride (dwords)
 //! record +0x4c u32 LDS bytes (`lds_byte_size`; mesh programs read it here)
 //! ```
 //!
 //! Rows are registers of the container's signature parts (`ISG1`, `OSG1`).
-//! Merged stages keep their stage data in another layout (not read).
+//! The other merged stages keep their stage data in another layout.
 //!
 //! Other kinds seen: 0x07 program header + bitcode (or a stub when stripped),
 //! 0x0a `xbop` (compiler options), 0x0e a table not decoded yet, 0x10 and
@@ -73,6 +76,7 @@ use crate::dxbc::{u32_at, u64_at};
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
+const KIND_NATIVE_UNCOMPRESSED: u32 = 0x0c;
 const KIND_NATIVE: u32 = 0x0d;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
@@ -115,6 +119,11 @@ const VS_INPUTS: usize = 0x24;
 const VS_INPUT_COUNT: usize = 0xc4;
 const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
+const GS_OUTPUTS: usize = 0x150;
+const GS_OUTPUT_COUNT: usize = 0x210;
+const GS_INSTANCES: usize = 0x280;
+const GS_MAX_VERTICES: usize = 0x284;
+const GS_VERTEX_STRIDE: usize = 0x28c;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
 const RECORD_LDS: usize = 0x4c;
@@ -325,9 +334,19 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+    Gs(GeometryIo),
     /// A linked vertex or pixel program ([`linked_program`]): no stage data,
     /// its I/O is derived from the code (`crate::linked`).
     Linked(LinkedIo),
+}
+
+/// Output layout of a native geometry program's on-chip ring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeometryIo {
+    pub outputs: Vec<VsOutput>,
+    pub instances: u32,
+    pub max_vertices: u32,
+    pub vertex_stride: u32,
 }
 
 /// What a linked program's I/O is derived with besides its code: pipeline
@@ -530,13 +549,19 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
+        let kind = u32_at(part, at)?;
+        if !matches!(kind, KIND_NATIVE_UNCOMPRESSED | KIND_NATIVE) {
             continue;
         }
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        let native = if kind == KIND_NATIVE_UNCOMPRESSED {
+            programs(blob)?
+        } else {
+            programs(&unpack(blob)?)?
+        };
+        out.extend(native);
     }
     Ok(out)
 }
@@ -1284,7 +1309,8 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         }
         let record =
             bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
-        let code = bytes(payload, u64_at(record, 0)?, u64_at(record, 8)?)
+        let code_at = u64_at(record, 0)?;
+        let code = bytes(payload, code_at, u64_at(record, 8)?)
             .ok_or(Malformed("native code out of bounds"))?;
         let vgprs = (u32_at(record, RECORD_REGS)? & 0x3FF) as u16;
         if vgprs > 256 {
@@ -1346,6 +1372,17 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+            HwStage::Gs => {
+                let data = payload
+                    .get((start + RECORD_SIZE) as usize..code_at as usize)
+                    .ok_or(Malformed("geometry stage data out of bounds"))?;
+                StageIo::Gs(GeometryIo {
+                    outputs: param_outputs(data, GS_OUTPUTS, GS_OUTPUT_COUNT)?,
+                    instances: u32_at(data, GS_INSTANCES)?,
+                    max_vertices: u32_at(data, GS_MAX_VERTICES)?,
+                    vertex_stride: u32_at(data, GS_VERTEX_STRIDE)?,
+                })
+            }
             _ => StageIo::None,
         };
         out.push(NativeProgram {
@@ -1420,7 +1457,11 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
 }
 
 fn vs_outputs(data: &[u8]) -> Result<Vec<VsOutput>, ShaderError> {
-    Ok(semantics(data, VS_OUTPUTS, 6, VS_OUTPUT_COUNT)?
+    param_outputs(data, VS_OUTPUTS, VS_OUTPUT_COUNT)
+}
+
+fn param_outputs(data: &[u8], at: usize, count_at: usize) -> Result<Vec<VsOutput>, ShaderError> {
+    Ok(semantics(data, at, 6, count_at)?
         .as_chunks::<6>()
         .0
         .iter()
@@ -1623,7 +1664,7 @@ pub(crate) mod fixture {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::fixture::{HASH, compute_meta, compute_packet, linked_code, linked_meta, table_record, words};
     use super::*;
 
@@ -2047,6 +2088,24 @@ mod tests {
         out
     }
 
+    pub(crate) fn synthetic_geometry(words: &[u32]) -> Vec<u8> {
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut blob = fssm(&[
+            (HwStage::Gs, &code),
+            (HwStage::Vs, &0xBF81_0000u32.to_le_bytes()),
+        ]);
+        let at = stage_data_at(&blob, HwStage::Gs);
+        // TEXCOORD0 is parameter 0, in signature row 1. Each vertex
+        // occupies two float4s in the output ring.
+        blob[at + 0x150..at + 0x156].copy_from_slice(&[6, 1, 0, 0, 0, 0]);
+        for (offset, value) in [(0x210, 1u32), (0x280, 1), (0x284, 3), (0x28c, 8)] {
+            blob[at + offset..at + offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut data = part(&[(KIND_NATIVE_UNCOMPRESSED, &blob)]);
+        data[..4].copy_from_slice(&0x0002_0066u32.to_le_bytes());
+        data
+    }
+
     #[test]
     fn finds_graphics_programs() {
         let native = xbch(&fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]));
@@ -2290,6 +2349,23 @@ mod tests {
             .map(|p| p.stage)
             .collect();
         assert_eq!(stages, [HwStage::Es, HwStage::Vs]);
+    }
+
+    #[test]
+    fn reads_uncompressed_fssm_from_xdat() {
+        let plain = fssm(&[(HwStage::Vs, &VS_CODE), (HwStage::Ps, &PS_CODE)]);
+        let compressed = xbch(&plain);
+        let raw = native_programs(&part(&[(0x12, &[0; 16]), (KIND_NATIVE_UNCOMPRESSED, &plain)])).unwrap();
+        let packed = native_programs(&part(&[(KIND_NATIVE, &compressed)])).unwrap();
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw, packed);
+    }
+
+    #[test]
+    fn rejects_truncated_uncompressed_fssm_from_xdat() {
+        let plain = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let data = part(&[(KIND_NATIVE_UNCOMPRESSED, &plain[..plain.len() - 1])]);
+        assert!(matches!(native_programs(&data), Err(Malformed("FSSM payload size disagrees"))));
     }
 
     #[test]
