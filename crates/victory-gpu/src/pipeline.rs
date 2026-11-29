@@ -255,6 +255,7 @@ impl Shader {
                     lut: self.lut,
                     #[cfg(feature = "diagnostics")]
                     peds: self.peds,
+                    interface: self.interface,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
