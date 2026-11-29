@@ -132,6 +132,8 @@ fn build() -> [u8; 32] {
             "VICTORY_HDR_CLAMP",
             // Whether constant LDS accumulator initialisations are hoisted to the entry.
             "VICTORY_LDS_INIT_HOIST",
+            // Which walks of the title's structure become host ray queries.
+            "VICTORY_RT_QUERY",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }

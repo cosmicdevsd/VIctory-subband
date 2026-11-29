@@ -42,6 +42,8 @@ mod book;
 #[cfg(windows)]
 mod dxc;
 #[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
 mod external;
 #[cfg(windows)]
 mod host;
@@ -79,6 +81,8 @@ pub mod queue;
 pub mod replay;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+pub mod rtcalls;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

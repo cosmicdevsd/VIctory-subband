@@ -197,6 +197,9 @@ pub fn run(
     let with_dlls = victory_hle::modules::bink::Movies { inner: &with_dlls };
     // DLSS and frame generation can see the title's FidelityFX calls.
     let with_dlls = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // The builder wrapper logs the title's calls or hands them to the host
+    // with VICTORY_DXR_TRACE or VICTORY_DXR_NATIVE, respectively.
+    let with_dlls = victory_hle::modules::bvh_builder::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",

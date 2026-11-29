@@ -49,6 +49,12 @@ static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
 static MOVIES: AtomicU64 = AtomicU64::new(0);
 static LAST_FLIP: Mutex<Option<Instant>> = Mutex::new(None);
+/// The frame token is one counter for the process. A frame wait and a test
+/// that keeps a bake until the next frame both move it, so they take this:
+/// a wait landing between the keep and its "not due yet" check would make
+/// the keep due in the middle of that test.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -372,6 +378,8 @@ mod tests {
 
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
+        // Shares the frame counter with the bake-keep test (`TEST_LOCK`).
+        let _hold = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let null = std::ptr::null();
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;

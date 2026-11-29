@@ -1055,6 +1055,8 @@ mod tests {
     #[test]
     fn a_result_written_over_after_its_bake_is_put_back() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // Shares the frame counter with the frame-wait test (`frame::TEST_LOCK`).
+        let _hold = crate::frame::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(host) = crate::host::host() else { return };
         // 64x64 BC1, one level, placed in memory of ours.
         let desc = [3u32, 0, 0, 0, 64, 0, 64, 0x1_0001, 71, 1, 0, 0x105, 0, 0];
