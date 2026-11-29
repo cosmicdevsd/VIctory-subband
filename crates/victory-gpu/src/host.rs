@@ -11318,6 +11318,10 @@ impl Meter {
             }
             if crate::resource::held_only() {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
+                if crate::resource::shrink_far() {
+                    let [shrunk, saved] = crate::resource::SHRUNK.each_ref().map(|n| n.load(Ordering::Relaxed));
+                    tracing::info!("placed texture copies reduced (VICTORY_SHRINK_FAR=1): {shrunk}, {} MB saved across replacements", saved >> 20);
+                }
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                 tracing::info!(
                     "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \

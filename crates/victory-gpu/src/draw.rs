@@ -2525,6 +2525,15 @@ impl State {
         // Decoration bakes' results due to be put back, ahead of this list's
         // draws (`VICTORY_BAKE_KEEP`; off by default).
         crate::bake_keep::tick(list);
+        // `VICTORY_TEXTURE_REFRESH_BUDGET=1`: uploads that make a host copy
+        // can take a whole pool block before the staging bytes reach 32 MiB.
+        // Look at the budget again before admitting the next slot.
+        static REFRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let refresh = *REFRESH.get_or_init(|| {
+            std::env::var_os("VICTORY_TEXTURE_REFRESH_BUDGET").is_some_and(|v| v == "1")
+        });
+        let copies = || crate::resource::KINDS[6].load(Ordering::Relaxed);
+        let mut made_before = if refresh { copies() } else { 0 };
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2550,11 +2559,6 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
-        // Bytes uploaded by this pass since the card was last asked
-        // whether it has room: asked again every 32 MiB (a pass may upload
-        // 192 MB and more, and one asking a pass let the queue run some
-        // 400 MB past its line while the world loaded: run 193).
-        let mut since_asked = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
@@ -2573,7 +2577,7 @@ impl State {
         // demand), or whose host copy for one with more levels, changed since
         // the last pass are made again from it; those whose new view's upload
         // has run are made from that.
-        host.texture_views_remade();
+        host.texture_views_remade(heap);
         host.texture_slots_flip();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
@@ -2584,6 +2588,14 @@ impl State {
         // The pass ahead of a decoration bake, with the card over the queue's line but not over its own
         // memory (`VICTORY_BAKE_ROOM=1`): its textures are made all the same, see where they are refused.
         let mut bake_room = baking && bake_room_on() && crate::resource::room_for_bake(memory);
+        // Also look again after 32 MiB staged into existing copies. A pass
+        // that asked just once ran some 400 MB past its line (run 193).
+        let mut since_asked = 0u64;
+        let check_room = |room: &mut bool, bake_room: &mut bool| {
+            let video = crate::host::host().and_then(|h| h.video_memory());
+            *room = *room && crate::resource::room(video);
+            *bake_room = *bake_room && crate::resource::room_for_bake(video);
+        };
         let mut past_the_line = 0u64;
         // The textures a bake draw samples (`VICTORY_BAKE_ADMIT=1`,
         // `crate::bake`): due now whatever the queue knew of them, served
@@ -2705,6 +2717,14 @@ impl State {
                 left = (all - at, if out_of_bytes { "bytes" } else { "time" });
                 break;
             }
+            if refresh && (room || bake_room) {
+                let made = copies();
+                if made != made_before {
+                    made_before = made;
+                    since_asked = 0;
+                    check_room(&mut room, &mut bake_room);
+                }
+            }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -2769,12 +2789,21 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            // A rewritten slot can still be in the due list. Buffers and
+            // empty slots do not spend the texture queue's room allowance.
+            let Some(held) = heap.handle(index).and_then(crate::descriptor::view)
+                .filter(crate::descriptor::host::is_texture_view)
+            else {
+                outcome!("no texture view");
+                host.texture_slot_done(index, write, None);
+                continue;
+            };
             // (A source's bytes, for the cap of those made past the room line.)
             let mut placed_len = 0;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            if let View::Placed(false, resource, desc) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
                 if source {
                     each[nth].1 = len.div_ceil(1024);
@@ -2810,13 +2839,18 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
-            {
-                outcome!("the host's own");
-                host.texture_slot_done(index, write, None);
-                continue;
+            if let View::Shader(object, _) = held {
+                if !crate::resource::title_fills(object as This) {
+                    outcome!("the host's own");
+                    host.texture_slot_done(index, write, None);
+                    continue;
+                }
+                if source {
+                    // Without a footprint this source cannot be charged to the cap.
+                    let size = crate::resource::texture_bytes(object as This);
+                    each[nth].1 = size.unwrap_or(0).div_ceil(1024);
+                    placed_len = size.unwrap_or(crate::bake::PAST_LINE_BYTES + 1);
+                }
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
@@ -2839,8 +2873,15 @@ impl State {
                 past_the_line += 1;
             }
             if !room && !bake_room {
-                let has_its_texture = reupload_when_full()
+                let mut has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                if !has_its_texture && !baking && !source && partly.is_none() && crate::resource::shrink_far()
+                    && let View::Placed(false, desc, view) = &held
+                    && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle))
+                {
+                    let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+                    has_its_texture = crate::resource::reuse_placed_levels(address, desc, crate::resource::first_mip(view));
+                }
                 // And not a texture the bake draw ahead samples
                 // (`VICTORY_BAKE_ADMIT=1`): made past the line, a few small
                 // ones up to a cap (`crate::bake::PastLine`).
@@ -3100,9 +3141,10 @@ impl State {
             since_asked += bytes;
             if (room || bake_room) && since_asked >= 32 << 20 {
                 since_asked = 0;
-                let video = crate::host::host().and_then(|h| h.video_memory());
-                room = room && crate::resource::room(video);
-                bake_room = bake_room && crate::resource::room_for_bake(video);
+                if refresh {
+                    made_before = copies();
+                }
+                check_room(&mut room, &mut bake_room);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

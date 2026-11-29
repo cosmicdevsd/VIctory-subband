@@ -1528,6 +1528,27 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
 }
 
+/// Whether a rewritten placed view can trade an existing copy for a
+/// smaller one while the queue has no room (`VICTORY_SHRINK_FAR=1`).
+#[cfg(windows)]
+pub(crate) fn shrink_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHRINK_FAR").is_some_and(|v| v == "1")) && held_only()
+}
+
+/// Reuse the copy of a placed texture shown from another level if this
+/// view fits it. When the last view of the finer levels has gone, try a
+/// smaller copy first. A failed allocation leaves the old copy usable.
+#[cfg(windows)]
+pub(crate) fn reuse_placed_levels(address: u64, desc: &[u32; 14], first: u32) -> bool {
+    let Some(this) = texture_at_made(address, desc) else { return false };
+    hosted_at(this, true, Some(first)).is_some()
+}
+
+/// Successful reductions and bytes saved by their smaller copies.
+#[cfg(windows)]
+pub(crate) static SHRUNK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
 /// their bytes; made again after that and their bytes; and host copies made
@@ -1738,13 +1759,37 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_at(this, make, None)
+}
+
+#[cfg(windows)]
+fn hosted_at(this: This, make: bool, reuse_first: Option<u32>) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.is_none() {
+    let smaller = if let Some(first) = reuse_first {
+        let (old, _) = made.as_ref()?;
+        let need = base_level(&r.desc, first);
+        if !old.filled || old.base > need.max(old.base.min(dropped_level(&r.desc))) {
+            return None;
+        }
+        let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(0).min(first);
+        // This upload starts at this view's first level. Wait for the view
+        // of the largest retained mip to make and fill the new copy whole.
+        (need > old.base
+            && base_level(&r.desc, viewed) == need
+            && texture_layout(&r.desc).is_some_and(|t| read_from(&t.planes[0].layout, first) == need)
+            && !old.grown.load(Relaxed)
+            && !is_aliased(this)
+            && !crate::texture::host_wrote(this as usize))
+            .then_some(need)
+    } else {
+        None
+    };
+    if made.is_none() || smaller.is_some() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
@@ -1796,8 +1841,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
-        let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        let mut base = smaller.unwrap_or(0);
+        if smaller.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1822,6 +1867,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         asking.made(texture.is_some());
         let Some(texture) = texture else {
+            if smaller.is_some() {
+                return made.clone();
+            }
             // (Not one that only waits for a place in a block,
             // `crate::pool::waiting`: it is asked for again.)
             if !crate::pool::waits() {
@@ -1848,7 +1896,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         host.dropped = dropped;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        host.grown.store(r.host.grown.swap(false, Relaxed) || smaller.is_some(), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
@@ -1864,6 +1912,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        if smaller.is_some() && let Some(old) = made.take() {
+            // Only replace a usable copy after making its successor. The
+            // slots keep the old copy until the successor's upload runs.
+            crate::texture::unstage(this);
+            r.host.wanted.store(reuse_first.unwrap_or(base), Relaxed);
+            SHRUNK[0].fetch_add(1, Relaxed);
+            SHRUNK[1].fetch_add(old.0.bytes.saturating_sub(host.bytes), Relaxed);
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2694,7 +2751,7 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
+    let card_rule = match memory {
         // With the gate (`crate::pool::gate`) by the queue's own line, so
         // that the reserve in the blocks ([`blocks_full`]) holds whatever
         // `VICTORY_TEXTURE_ROOM_PERCENT` says (at 90 the two are the same).
@@ -2709,6 +2766,7 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let (idle_ms, most, unmapped_only) = idle_sweep_policy(card_rule, crate::ram::texture_idle_ms());
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2743,7 +2801,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole || (idle_ms < 60_000 && !unmapped_only) {
         usize::MAX
     } else {
         PART
@@ -2774,6 +2832,10 @@ pub(crate) fn let_go_idle() {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    && (!unmapped_only || (r.host.placed.load(Relaxed)
+                        && footprint(&r.desc).is_some_and(|f| {
+                            crate::texture::unmapped(r.data().cast_const(), f.size as usize)
+                        })))
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2816,11 +2878,23 @@ pub(crate) fn let_go_idle() {
     if went > 0 {
         crate::host::trail(|| {
             format!(
-                "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
+                "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}{}",
                 bytes >> 10,
-                first.unwrap_or(0)
+                first.unwrap_or(0),
+                if unmapped_only { "; unmapped under host commit pressure" } else { "" }
             )
         });
+    }
+}
+
+/// While the card is under pressure its sweep must still reach mapped idle
+/// copies. Under host pressure alone, take only copies of unmapped memory.
+#[cfg(windows)]
+fn idle_sweep_policy((idle, most): (u64, u64), host_idle: Option<u64>) -> (u64, u64, bool) {
+    if let Some(host_idle) = host_idle.filter(|_| most == u64::MAX && idle >= 60_000) {
+        (host_idle, u64::MAX, true)
+    } else {
+        (idle, most, false)
     }
 }
 
@@ -3734,6 +3808,20 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// The title memory a texture object takes, for the upload queue's byte
+/// allowance. Buffers and objects without a layout take no such allowance.
+#[cfg(windows)]
+pub(crate) fn texture_bytes(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    footprint(desc).map(|f| f.size)
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use, and for a slot swept
@@ -4033,6 +4121,15 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn host_pressure_does_not_narrow_the_card_sweep() {
+        assert_eq!(idle_sweep_policy((600_000, u64::MAX), None), (600_000, u64::MAX, false));
+        assert_eq!(idle_sweep_policy((600_000, u64::MAX), Some(1_000)), (1_000, u64::MAX, true));
+        assert_eq!(idle_sweep_policy((5_000, 256 << 20), Some(1_000)), (5_000, 256 << 20, false));
+        assert_eq!(idle_sweep_policy((5_000, u64::MAX), Some(1_000)), (5_000, u64::MAX, false));
+    }
 
     /// `VICTORY_E5_TARGETS`: only `r11g11b10` (any case) asks for
     /// R11G11B10_FLOAT; unset or anything else keeps 16-bit float RGBA.
