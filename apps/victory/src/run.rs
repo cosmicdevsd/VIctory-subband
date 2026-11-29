@@ -150,8 +150,8 @@ pub fn run(
         dlls: &dlls,
     };
     // NVIDIA Streamline (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`, `VICTORY_REFLEX`;
-    // off by default): loaded before the imports are bound, so that with
-    // DLSS the title's FidelityFX imports go through ours; nothing is loaded
+    // off by default): loaded before the imports are bound, so that DLSS
+    // and frame generation can see the title's FidelityFX calls; nothing is loaded
     // without a switch.
     #[cfg(windows)]
     let streamline = victory_hle::streamline::init();

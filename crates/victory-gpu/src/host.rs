@@ -1524,10 +1524,10 @@ pub(crate) struct HostList {
     rested: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
-    /// The DLSS upscaling this list recorded since it was reset (0: none):
+    /// The upscaling this list recorded since it was reset:
     /// at its submission its depth and motion vectors become what frame
     /// generation tags at the next present (`crate::streamline`).
-    upscale: std::sync::atomic::AtomicU64,
+    upscale: std::sync::Mutex<Option<Result<crate::streamline::FramegenInputs, &'static str>>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -5068,7 +5068,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 rested: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
-                upscale: std::sync::atomic::AtomicU64::new(0),
+                upscale: std::sync::Mutex::new(None),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7188,10 +7188,11 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation; nothing without it).
-        for run in runs {
-            let id = run.upscale.swap(0, Ordering::Relaxed);
-            if id != 0 {
-                crate::streamline::submitted(id);
+        if crate::streamline::framegen_ready() {
+            for run in runs {
+                if let Some(inputs) = run.take_upscale() {
+                    crate::streamline::submitted(inputs);
+                }
             }
         }
         let was_working = working(true);
@@ -7846,10 +7847,14 @@ impl Host {
 }
 
 impl HostList {
-    /// This list recorded DLSS upscaling `id` (frame generation takes its
-    /// depth and motion vectors once the list is submitted).
-    pub(crate) fn mark_upscale(&self, id: u64) {
-        self.upscale.store(id, Ordering::Relaxed);
+    /// Hold the inputs on their list so a discarded list cannot supply the
+    /// next present's depth and motion vectors.
+    pub(crate) fn mark_upscale(&self, inputs: Result<crate::streamline::FramegenInputs, &'static str>) {
+        *self.upscale.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs);
+    }
+
+    fn take_upscale(&self) -> Option<Result<crate::streamline::FramegenInputs, &'static str>> {
+        self.upscale.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
@@ -7983,7 +7988,9 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // A list reused has not recorded an upscaling yet (frame generation
         // tags only one this recording submitted).
-        self.upscale.store(0, Ordering::Relaxed);
+        if crate::streamline::framegen_ready() {
+            self.take_upscale();
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -11012,7 +11019,7 @@ impl Presenter {
     /// Presents the back buffer: at once where the swap chain allows it ([`tearing`]), else at
     /// the screen's next refresh. A present of the first kind the system refuses is sent again
     /// of the second, and so are all presents after it.
-    fn present(&mut self, frame: u64) {
+    fn present(&mut self, frame: u64) -> bool {
         let flags = if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
         // SAFETY: the back buffer's copy was submitted on the queue the swap chain was made on.
         let shown = unsafe { self.swap_chain.Present(0, flags) };
@@ -11022,11 +11029,12 @@ impl Presenter {
             tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
             self.presents_tearing = false;
             // SAFETY: as above.
-            let _ = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+            return unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.is_ok();
         } else if shown.is_err() && !self.present_refused {
             self.present_refused = true;
             tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
         }
+        shown.is_ok()
     }
 }
 
@@ -11151,7 +11159,7 @@ impl Meter {
         crate::draw::constant_views_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
-        crate::streamline::line(frames, fps);
+        crate::streamline::line(frames);
         crate::queue::behind_line(frames);
         crate::titletime::line(frames);
         card_clock_line(frames, ms);
@@ -11674,8 +11682,8 @@ impl Host {
                 overlay: None,
                 size: [width, height],
             });
-            p.present(frame);
-            crate::streamline::present_ends(presenting);
+            let shown = p.present(frame);
+            crate::streamline::present_ends(presenting, shown);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.meter.frame(p.hwnd);
@@ -11870,8 +11878,8 @@ impl Host {
                 overlay: planes.get(1).map(|&(t, s, _)| (t, s)),
                 size: [width, height],
             });
-            p.present(frame);
-            crate::streamline::present_ends(presenting);
+            let shown = p.present(frame);
+            crate::streamline::present_ends(presenting, shown);
             p.meter.frame(p.hwnd);
         }
         Some(false)
