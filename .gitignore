@@ -76,3 +76,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Drawn by scripts/pc-icons.ps1 (binary pictures stay out of the repository: docs/asset-policy.md)
+scripts/pc-icons/
+scripts/pc-icons-sheet.png
