@@ -113,6 +113,37 @@ fn lowered_on(
     lowered_counted(native, p, wide, host_wave, false)
 }
 
+#[test]
+fn wave32_groups_lower_thread_ids_with_the_group_counter() {
+    let words = [
+        0xD765_0003,
+        0x0001_007E,                       // v_mbcnt_lo_u32_b32 v3, exec_lo, 0
+        0x3408_0285,                       // v_lshlrev_b32 v4, 5, v1
+        0x4A08_0104,                       // v_add_nc_u32 v4, v4, v0
+        0x3408_0882,                       // v_lshlrev_b32 v4, 2, v4
+        0x7E0A_0281,                       // v_mov_b32 v5, 1
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 4, // buffer_store_dword v5, v4, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, false, 64);
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | 1 << 11, // Thread IDs x and y in v0 and v1.
+        threads: [32, 2, 1],
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let lower_with = |on| {
+        let was = lower::TEST_GROUP_COUNTER.replace(Some(on));
+        let shader = lowered(&native, &p, &HashSet::new());
+        lower::TEST_GROUP_COUNTER.set(was);
+        shader.unwrap().dxil
+    };
+    let dxil = lower_with(true);
+    assert_ne!(dxil, lower_with(false));
+    if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        validator.validate(&mut dxil.clone()).expect("DXIL validation failed");
+    }
+}
+
 fn lowered_counted(
     native: &NativeProgram,
     p: &ir::Program,

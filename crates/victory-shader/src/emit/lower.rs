@@ -386,9 +386,13 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// The LDS dword handing out thread indices to groups of host wave32s.
+    ticket: Option<u32>,
     /// VGPRs the program reads lanes of, also kept per lane in LDS ([`LaneMirror`]).
     mirror: Option<LaneMirror>,
     wave_base: Option<V>,
+    /// This thread's rank among the host lanes taking a run from the group counter.
+    wave_rank: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -1388,6 +1392,23 @@ fn scalar_min_max_scc_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MIN_MAX_SCC").is_some_and(|v| v == "1"))
 }
 
+/// Whether to allocate console thread indices from a group counter. A host
+/// may fill the waves of a 2-D group with interleaved flat thread indices.
+/// Rounding down each wave's first index can give two waves the same run.
+fn group_counter_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GROUP_COUNTER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_GROUP_COUNTER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GROUP_COUNTER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// A one-source quad broadcast can also read a lane that took another
 /// branch. With the switch it uses the same guard as the other quad reads.
 fn quad_broadcast_guard_on() -> bool {
@@ -1766,6 +1787,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut ticket: Option<u32> = None;
         let mut mirror: Option<LaneMirror> = None;
         let mut paired = None;
         if let StageIo::Cs(cs) = x.native.io {
@@ -1924,6 +1946,9 @@ impl<'a> Lower<'a> {
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            } else if console_lanes && wave == 32 && group > wave && s.lds_dwords < 8192 && group_counter_on() {
+                ticket = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -2122,8 +2147,10 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            ticket,
             mirror,
             wave_base: None,
+            wave_rank: None,
             flat: None,
             no_barrier,
             fence_only,
@@ -4613,13 +4640,10 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A console wave64 program in host waves of 32: the first console thread of this host wave
-    /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// The first console thread of this host wave, taken from an LDS counter
+    /// in the entry block, where every thread can meet before using it.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let slot = self.halves.or(self.ticket)?;
         if let Some(v) = self.wave_base {
             return Some(v);
         }
@@ -4628,6 +4652,36 @@ impl<'a> Lower<'a> {
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
+        if self.ticket.is_some() {
+            self.s.m.atomic(e, Rmw::Xchg, ptr, zero);
+            self.group_sync(e);
+            // Full waves take runs from the low half of the counter. Partial
+            // waves count their active lanes in the high half, past the full runs.
+            let one = self.s.m.i32(1);
+            let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+            let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
+            let rank = self.s.op(e, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, sum, unsigned]);
+            let k32 = self.s.m.i32(32);
+            let full = self.s.m.cmp(e, pred::EQ, count, k32);
+            let first = self.s.m.cmp(e, pred::EQ, rank, zero);
+            let sixteen = self.s.m.i32(16);
+            let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
+            let take = self.s.m.select(e, full, k32, high);
+            let add = self.s.m.select(e, first, take, zero);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+            let low_mask = self.s.m.i32(0xffff);
+            let low = self.s.m.bin(e, Bin::And, found, low_mask);
+            let past = self.s.m.bin(e, Bin::LShr, found, sixteen);
+            let group: u32 = self.s.threads.expect("compute").iter().product();
+            let runs = self.s.m.i32(group / 32 * 32);
+            let tail = self.s.m.bin(e, Bin::Add, runs, past);
+            let base = self.s.m.select(e, full, low, tail);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            self.wave_rank = Some(rank);
+            return Some(base);
+        }
         self.s.m.store(e, ptr, zero);
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
@@ -4642,13 +4696,13 @@ impl<'a> Lower<'a> {
         Some(base)
     }
 
-    /// The console thread index of this thread in the group: `wave_base` plus the host lane
-    /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
+    /// The console thread index of this thread in the group: the start of
+    /// the wave's run plus its lane, or its active rank with the group counter.
     fn console_thread(&mut self) -> V {
         let (e, i32t) = (self.s.entry, self.s.t.i32);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         if let Some(base) = self.wave_base() {
-            return self.s.m.bin(e, Bin::Add, base, lane);
+            return self.s.m.bin(e, Bin::Add, base, self.wave_rank.unwrap_or(lane));
         }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
@@ -5149,7 +5203,7 @@ impl<'a> Lower<'a> {
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() {
+        if self.halves.is_some() || self.ticket.is_some() {
             let f = self.console_thread();
             self.s.flags |= flags::WAVE_OPS;
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
