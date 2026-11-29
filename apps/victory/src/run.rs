@@ -149,6 +149,7 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    let with_dlls = victory_hle::modules::bink::Movies { inner: &with_dlls };
     // NVIDIA Streamline (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`, `VICTORY_REFLEX`;
     // off by default): loaded before the imports are bound, so that with
     // DLSS the title's FidelityFX imports go through ours; nothing is loaded
@@ -175,6 +176,9 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
     if execute {
+        if let Some(interval_us) = victory_hle::protected_interval_us() {
+            crate::title_patch::frame_timing::apply(&image, interval_us)?;
+        }
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
@@ -381,6 +385,7 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let resolver = victory_hle::modules::bink::Movies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

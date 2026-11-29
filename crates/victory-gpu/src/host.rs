@@ -11013,7 +11013,7 @@ impl Presenter {
     /// Presents the back buffer: at once where the swap chain allows it ([`tearing`]), else at
     /// the screen's next refresh. A present of the first kind the system refuses is sent again
     /// of the second, and so are all presents after it.
-    fn present(&mut self, frame: u64) {
+    fn present(&mut self, frame: u64) -> bool {
         let flags = if self.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
         // SAFETY: the back buffer's copy was submitted on the queue the swap chain was made on.
         let shown = unsafe { self.swap_chain.Present(0, flags) };
@@ -11023,11 +11023,13 @@ impl Presenter {
             tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
             self.presents_tearing = false;
             // SAFETY: as above.
-            let _ = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
+            return unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) }.0 == 0;
         } else if shown.is_err() && !self.present_refused {
             self.present_refused = true;
             tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
         }
+        // DXGI_STATUS_OCCLUDED and errors do not count as shown frames.
+        shown.0 == 0
     }
 }
 
@@ -11074,6 +11076,8 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    rendered_since_log: u64,
+    shown_since_log: u64,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -11088,6 +11092,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            rendered_since_log: 0,
+            shown_since_log: 0,
             caption: None,
         }
     }
@@ -11098,12 +11104,14 @@ impl Meter {
     }
 
     /// Counts a presented frame.
-    fn frame(&mut self, hwnd: HWND) {
+    fn frame(&mut self, hwnd: HWND, shown: u64) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.rendered_since_log += 1;
+        self.shown_since_log += shown;
         crate::stall::presented([
             SUBMISSION_US[0].load(Ordering::Relaxed),
             SUBMISSION_US[1].load(Ordering::Relaxed),
@@ -11253,8 +11261,19 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+            let seconds = self.logged.elapsed().as_secs_f64();
+            let rendered_fps = std::mem::take(&mut self.rendered_since_log) as f64 / seconds;
+            let shown_fps = std::mem::take(&mut self.shown_since_log) as f64 / seconds;
+            let (interval_us, pacing) = crate::frame::pacing_status();
+            tracing::info!(
+                rendered_fps = format_args!("{rendered_fps:.1}"),
+                shown_fps = format_args!("{shown_fps:.1}"),
+                interval_us,
+                pacing,
+                "frame pacing"
+            );
             crate::stall::line(
-                self.logged.elapsed().as_secs_f64(),
+                seconds,
                 crate::draw::HEAP_TEXTURES_QUEUE[2].load(Ordering::Relaxed),
                 crate::draw::HEAP_TEXTURES_QUEUE[5].load(Ordering::Relaxed),
             );
@@ -11675,11 +11694,11 @@ impl Host {
                 overlay: None,
                 size: [width, height],
             });
-            p.present(frame);
-            crate::streamline::present_ends(presenting);
+            let accepted = p.present(frame);
+            let shown = crate::streamline::present_ends(presenting, accepted);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            p.meter.frame(p.hwnd, shown);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
@@ -11871,9 +11890,9 @@ impl Host {
                 overlay: planes.get(1).map(|&(t, s, _)| (t, s)),
                 size: [width, height],
             });
-            p.present(frame);
-            crate::streamline::present_ends(presenting);
-            p.meter.frame(p.hwnd);
+            let accepted = p.present(frame);
+            let shown = crate::streamline::present_ends(presenting, accepted);
+            p.meter.frame(p.hwnd, shown);
         }
         Some(false)
     }

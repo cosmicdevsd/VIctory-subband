@@ -61,9 +61,9 @@
       "default": "30",
       "values": [
         { "value": "30", "effect": {} },
-        { "value": "60", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "16667" } } },
-        { "value": "120", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "8333" } } },
-        { "value": "uncapped", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "1000" } } }
+        { "value": "60", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "16667", "VICTORY_FRAME_TIMING": "1" } } },
+        { "value": "120", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "8333", "VICTORY_FRAME_TIMING": "1" } } },
+        { "value": "uncapped", "effect": { "env": { "VICTORY_FRAME_INTERVAL_US": "0", "VICTORY_FRAME_TIMING": "1" } } }
       ]
     },
     {

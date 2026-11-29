@@ -258,26 +258,27 @@ mod tests {
         assert!(!r.env.contains_key("VICTORY_BVH_BUILDER"));
     }
 
-    /// The performance panel is on unless switched off (`VICTORY_PANEL`). 30
-    /// is the game's own cap and sets nothing; the other caps are the
-    /// engine's frame interval, which this branch only hands over.
+    /// The performance panel is on unless switched off (`VICTORY_PANEL`).
+    /// Faster rendered rates also ask the engine to adjust the title's timers.
     #[test]
     fn the_panel_and_the_frame_cap() {
         let r = run(&Map::new(), &[], "");
         assert_eq!(r.env["VICTORY_PANEL"], "1");
         assert!(!r.env.contains_key("VICTORY_FRAME_INTERVAL_US"));
+        assert!(!r.env.contains_key("VICTORY_FRAME_TIMING"));
         let mut saved = Map::new();
         set(&mut saved, "performance_panel", Value::Bool(false));
-        set(&mut saved, "frame_rate", Value::String("60".into()));
-        let r = run(&saved, &[], "");
-        assert_eq!(r.env["VICTORY_PANEL"], "0");
-        assert_eq!(r.env["VICTORY_FRAME_INTERVAL_US"], "16667");
-        set(&mut saved, "frame_rate", Value::String("120".into()));
-        assert_eq!(run(&saved, &[], "").env["VICTORY_FRAME_INTERVAL_US"], "8333");
-        set(&mut saved, "frame_rate", Value::String("uncapped".into()));
-        assert_eq!(run(&saved, &[], "").env["VICTORY_FRAME_INTERVAL_US"], "1000");
+        for (choice, interval) in [("60", "16667"), ("120", "8333"), ("uncapped", "0")] {
+            set(&mut saved, "frame_rate", Value::String(choice.into()));
+            let r = run(&saved, &[], "");
+            assert_eq!(r.env["VICTORY_PANEL"], "0");
+            assert_eq!(r.env["VICTORY_FRAME_INTERVAL_US"], interval);
+            assert_eq!(r.env["VICTORY_FRAME_TIMING"], "1");
+        }
         set(&mut saved, "frame_rate", Value::String("30".into()));
-        assert!(!run(&saved, &[], "").env.contains_key("VICTORY_FRAME_INTERVAL_US"));
+        let r = run(&saved, &[], "");
+        assert!(!r.env.contains_key("VICTORY_FRAME_INTERVAL_US"));
+        assert!(!r.env.contains_key("VICTORY_FRAME_TIMING"));
     }
 
     #[test]
