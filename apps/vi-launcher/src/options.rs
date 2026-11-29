@@ -345,11 +345,12 @@ mod tests {
         let mut found = BTreeMap::new();
         // Every `VICTORY_NAME = 'value'` outside comments and outside the
         // blocks of play.ps1's profiles this launcher does not offer (-LowVram,
-        // -LowRam, -InPlace: a run without them is the base).
+        // -LowRam, -InPlace; -Fps, given by the frame rate choice: a run
+        // without them is the base).
         let mut in_profile = false;
         let lines = play.lines().filter(|l| {
             let t = l.trim();
-            if ["if ($LowVram) {", "if ($LowRam) {", "if ($InPlace) {"].contains(&t) {
+            if ["if ($LowVram) {", "if ($LowRam) {", "if ($InPlace) {", "if ($PSBoundParameters.ContainsKey('Fps')) {"].contains(&t) {
                 in_profile = true;
             } else if in_profile && t == "}" {
                 in_profile = false;
