@@ -35,10 +35,16 @@ frame rates are a little low; the picture columns are not affected.
 | The same | the prison | 18.0 (15.2) | 6,957 of 6,864 MB | the submissions' preparation is 35 to 41 ms a frame: the limit |
 | The same at a 1080p output with DLSS Frame Generation (`VICTORY_DLSS_OUTPUT=1080p`, `VICTORY_FRAMEGEN=1`) | the boat | 14.9 (10.9) | 6,821 of 6,885 MB | frame generation made no frame ("out of VRAM") and DLSS failed at the 1080p output: not usable yet |
 | trustno1-coder/VIctory-NVIDIA `568c5e5d2` with its own launcher's defaults (`play-foxhound.ps1`: Series X, 1440p, DLSS Quality, no frame cap) | the prison | 2 to 5 | | preparation 87 to 106 ms and copies back 41 to 64 ms a frame on this PC; its first start of a new build is slow by its README |
+| Ours with DLSS Quality and no frame cap, the title stepping by its own timers (`VICTORY_FRAME_TIMING=1`, `VICTORY_FRAME_INTERVAL_US=0`) | the prison | 20.7 (20.3) | | no line under 20 against 66% at the title's 30 Hz pace: a frame that misses 33 ms no longer waits for the next tick |
+| The final integration (`teste/junto-v6`: the above, tn1's newer pull requests, PC key prompts, the ray tracing line off) with DLSS Quality | the boat | 19.4 (16.6) | 6,723 of 6,836 MB | |
+| The same without DLSS (half-size scene, 1080p picture) and no frame cap | the prison | 12.4 (12.2) | 7,639 of 6,743 MB | no frame cap puts more frames in flight and the card over its budget: the cap stays at 30 by default |
+| The same | the boat | 19.1 (17.4) | 7,248 of 6,824 MB | |
 
-**Stability that night:** 2 of the 10 runs that reached the world ended in the title's own
-crash at `+0x4e9b54a` (issue 31), both with DLSS asked for, before the DLSS path's last fixes;
-the 3 DLSS runs of the final build did not crash.
+**Stability that night:** of the 16 runs that reached the world (5 to 10 minutes each), 13
+ended without a crash. The 3 crashes are the title's own at `+0x4e9b54a`/`+0x4e9b578`
+(issue 31), all on the boat with DLSS asked for (3 of the 8 boat runs with DLSS); none without
+DLSS. A trace of our writes into the title's command ring (`VICTORY_RING_WRITE_TRACE`) saw no
+write of ours there before the last one: the object a record points to was what broke.
 
 ## Frame rate, before and after
 

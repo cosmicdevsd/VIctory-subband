@@ -53,10 +53,14 @@ mission (the boat)**, with the player in control.
 Two ways to play it now, on the same 8 GB card:
 
 - **Series S profile** (the default): about 27 to 30 fps (numbers below), a softer picture.
-- **Series X profile with DLSS Quality** (`VICTORY_DLSS=quality`: 1706x960 inside, 2560x1440
-  out): about **18 to 19 fps** in the prison and on the boat, a much sharper picture, the
-  card inside its budget. Measured on the night of 28 Nov in
-  [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+- **Series X profile** (the launcher's, with the night's picture set: the light estimated
+  from the frame, the shader and 8 GB texture fixes; a 1080p picture of a half-size scene):
+  about **18 to 20 fps** in the prison and on the boat, no crash in its runs.
+- **Series X with DLSS Quality** (the launcher's image choice: 1706x960 inside, 2560x1440
+  out): about 18 to 19 fps with a much sharper picture, but the title's crash of issue 31
+  came in 3 of 8 boat runs with DLSS, so it is an option, not the default.
+
+Measured on the night of 28 Nov in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Status by area
 
@@ -66,7 +70,7 @@ Two ways to play it now, on the same 8 GB card:
 | Shaders exact on 32-lane cards | the wave-wide fallback brings back the console wave64 programs no other form translated (screen probes, shadow and decal classification, TAA and reflection resolves), `VICTORY_WAVE_WIDE_FALLBACK=1`, not the default yet | ported from trustno1-coder/VIctory-NVIDIA `9bba2a208`; its author counts 77 of 79 such programs |
 | Textures | **212 of 227 layout cases match the GDK's own (93%)** with `VICTORY_XG_GDK_LAYOUT=1`; the 8 GB fixes (no black for a frame, blurry instead of black when the card is full, small textures apart) behind their switches | each case compared with the installed GDK's texture library |
 | Ray tracing | the title's own ray-traced light runs (`-RayTracing`) but at under 1 fps on an 8 GB card; **native ray tracing: 0 of its 5 steps** | the prison, 28 Nov |
-| Stability | **8 of the 10 runs** of 28 to 29 Nov that reached the world (5 to 10 minutes each) **ended without a crash**; the 2 crashes are the title's own at `+0x4e9b54a` (issue 31), both with DLSS asked for before its last fixes | the run logs
+| Stability | **13 of the 16 runs** of 28 to 29 Nov that reached the world (5 to 10 minutes each) **ended without a crash**; the 3 crashes are the title's own at `+0x4e9b54a` (issue 31), all on the boat with DLSS asked for; none without DLSS | the run logs
 
 **Current numbers** (RTX 4060 Ti 8 GB, 1920x1080, the title's upscaler, mode 6): about
 **27 to 30 fps walking in the prison** and **30 fps standing still**, with the card 87 to
