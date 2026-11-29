@@ -96,6 +96,7 @@ fn build() -> [u8; 32] {
             "VICTORY_CODE_TABLE_TRIM",
             "VICTORY_WAVE_ENTRY_SKIPS",
             "VICTORY_HELPER_OWN",
+            "VICTORY_QUAD_BROADCAST_GUARD",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
             "VICTORY_STRICT_JOINS",

@@ -1388,6 +1388,13 @@ fn scalar_min_max_scc_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MIN_MAX_SCC").is_some_and(|v| v == "1"))
 }
 
+/// A one-source quad broadcast can also read a lane that took another
+/// branch. With the switch it uses the same guard as the other quad reads.
+fn quad_broadcast_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_BROADCAST_GUARD").is_some_and(|v| v == "1"))
+}
+
 /// Where a program's constant table starts in its code: where its instructions end,
 /// unless a load at a fixed offset reads below that (then at `lowest`, the lowest offset
 /// any load or descriptor names). The program's constants follow its instructions, and a
@@ -5351,7 +5358,7 @@ impl<'a> Lower<'a> {
         // One lane for all.
         if lanes.iter().all(|&l| l == lanes[0]) {
             let n = self.s.m.i32(lanes[0].into());
-            return self.s.op(
+            let r = self.s.op(
                 c,
                 "quadReadLaneAt.i32",
                 Attr::NoUnwind,
@@ -5359,6 +5366,11 @@ impl<'a> Lower<'a> {
                 122,
                 &[x, n],
             );
+            return if quad_broadcast_guard_on() {
+                self.quad_read_guarded(x, r, lanes)
+            } else {
+                r
+            };
         }
         // Else each lane's own, its neighbour across in x (1) or y (2), or
         // the diagonal one (3).
@@ -5412,7 +5424,7 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(at, pred::NE, t, z)
     }
 
-    /// In divergent control flow ([`quad_divergent_on`]), `r` (the quad read of `x`) where the
+    /// In divergent control flow, `r` (the quad read of `x`) where the
     /// lane it reads runs this code on the host, else this lane's own `x`. A lane of the quad that
     /// took the other way gives the host's leftover there: as a derivative's other half that was
     /// a garbage normal or mip, and the bloom spread the bright or NaN pixels over the screen
@@ -13677,6 +13689,61 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn one_source_quad_broadcast_guards_only_divergent_pixels() {
+        let words: [u32; 7] = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0001, // s_cbranch_execz over the divergent body
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let all = super::all_lane_blocks(&st).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let bad = std::collections::HashMap::new();
+        let mut l = super::Lower::new(&parts, &bad);
+        let x = l.s.m.i32(7);
+        let ballot = "dx.op.waveActiveBallot";
+        l.cur_ir = all.iter().position(|&a| a).unwrap();
+        l.quad_read(x, [1; 4]);
+        assert_eq!(l.s.m.calls(ballot), 0);
+        l.cur_ir = all.iter().position(|&a| !a).unwrap();
+        assert_eq!(l.quad_read(x, [0, 1, 2, 3]), x);
+        assert_eq!(l.s.m.calls(ballot), 0);
+        l.quad_read(x, [1; 4]);
+        assert_eq!(l.s.m.calls(ballot), usize::from(super::quad_broadcast_guard_on()));
+    }
 
     /// The constant table starts after the instructions, unless a load at a
     /// fixed offset reads inside them.

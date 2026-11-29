@@ -230,6 +230,14 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    #[cfg(test)]
+    pub(super) fn calls(&self, name: &str) -> usize {
+        let Some(&f) = self.func_ids.get(name) else {
+            return 0;
+        };
+        self.insts.iter().filter(|i| matches!(i.op, Op::Call(id, _) if id == f)).count()
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
