@@ -104,6 +104,9 @@ struct Last {
     /// That read found it changed: it is streaming in
     /// ([`partial_frames`]).
     partial_moved: bool,
+    /// A guarded write not yet read, including one seen after this frame's
+    /// partial read.
+    partial_pending: bool,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -490,6 +493,18 @@ fn partial_frames(moved: bool) -> u64 {
 /// [`partial_frames`] with the switch's value `fast` (0: off).
 fn partial_wait(moved: bool, fast: u64) -> u64 {
     if moved && fast > 0 { fast } else { 30 }
+}
+
+/// `VICTORY_PARTIAL_WRITTEN=1`: a guarded write can bring the next partial
+/// read forward, while other reads keep the [`partial_frames`] interval.
+fn partial_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_WRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// Read at most once a frame, even if a write bypasses the normal delay.
+fn partial_due(read: Option<u64>, frame: u64, wait: u64, pending: bool) -> bool {
+    read.is_none_or(|at| frame.saturating_sub(at) >= if pending { 1 } else { wait })
 }
 
 /// Whether a refresh that reads a texture through the kernel lets the
@@ -1345,6 +1360,7 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            last.partial_pending = false;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
@@ -1374,6 +1390,7 @@ impl Staging {
         {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            last.partial_pending |= !unwritten && !written.is_empty() && partial_written();
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1385,7 +1402,7 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
+            if unwritten && !turn && !hot && !last.partial_pending {
                 return 0;
             }
             blind = unwritten;
@@ -1421,14 +1438,15 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Reading around unmapped pages is slow, so limit how often
+            // it is done. Remember a guarded write blocked by a read in
+            // the same frame so it can be read on the next one.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + partial_frames(last.partial_moved)) {
+            if !partial_due(last.partial, frame, partial_frames(last.partial_moved), last.partial_pending) {
                 return 0;
             }
             last.partial = Some(frame);
+            last.partial_pending = false;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_title_held(self.memory, size, &mut mapped, early, |read| {
@@ -1453,6 +1471,7 @@ impl Staging {
             last.partial_moved = changed;
             return size;
         }
+        last.partial_pending = false;
         if through_copy() {
             return with_title_held(self.memory, size, &mut mapped, early, |tiled| {
                 let hash = digest(tiled);
@@ -1510,6 +1529,7 @@ impl Staging {
             true
         });
         if read {
+            last.partial_pending = false;
             UNLOCKED[0].fetch_add(1, Relaxed);
             size
         } else if last.hash.is_none() && fill_unlocked() {
@@ -1556,6 +1576,7 @@ impl Staging {
             last.asked = 0;
             crate::descriptor::host::read_short(start);
         } else {
+            last.partial_pending = false;
             crate::descriptor::host::read_all(start);
         }
         size
@@ -2043,7 +2064,17 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 
 #[cfg(test)]
 mod title_memory_tests {
-    use super::{partial_wait, with_title, with_title_held};
+    use super::{partial_due, partial_wait, with_title, with_title_held};
+
+    #[test]
+    fn a_guarded_write_brings_forward_the_next_partial_read() {
+        assert!(partial_due(None, 100, 30, false));
+        assert!(!partial_due(Some(100), 100, 30, true));
+        assert!(partial_due(Some(100), 101, 30, true));
+        assert!(!partial_due(Some(100), 129, 30, false));
+        assert!(partial_due(Some(100), 130, 30, false));
+        assert!(partial_due(Some(100), 104, 4, false));
+    }
 
     /// A partly mapped texture is read again after 30 frames; with
     /// `VICTORY_PARTIAL_REREAD` sooner, but only after a read that found it
