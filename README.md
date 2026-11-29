@@ -3,8 +3,9 @@
 VI-BR-PORT (the 8 GB NVIDIA build of VIctory) with a profile for a **10 GB RTX 3080
 on a 1440p monitor** built into the engine, so it works as an **XSEmu custom
 runner**: in XSEmu Launcher, Runners → add a custom runner →
-`https://github.com/cosmicdevsd/VIctory-3080`, then pick it with the Series X
-console. It also works with this repository's own launcher and `scripts\play.ps1 -Rtx3080`.
+`https://github.com/cosmicdevsd/VIctory-3080`, then pick it for your game. It runs
+Series X only and pre-caches shaders and NVIDIA pipelines by itself before each
+run. It also works with this repository's own launcher and `scripts\play.ps1 -Rtx3080`.
 
 What the profile sets, how to fall back if the card runs out of memory, and the
 XSEmu notes: [docs/rtx3080.md](docs/rtx3080.md). Untested on a 3080 so far.

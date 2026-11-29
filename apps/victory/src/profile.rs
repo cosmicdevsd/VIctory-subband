@@ -5,14 +5,23 @@
 //!
 //! The switches are the launcher's, read from the same files it reads
 //! (`apps/vi-launcher/base.json`, `scripts/launcher/options.json`): the base,
-//! the fast set and no ray tracing, then with `--console series-x` the Series X
-//! profile and the `rtx_3080` option on top. With `--console series-s` the
-//! base alone, the 8 GB build's default run.
+//! the fast set and no ray tracing, then the Series X profile and the
+//! `rtx_3080` option on top. This build is Series X only: with the built-in
+//! profile, `run` always runs as a Series X, whatever `--console` says.
+//!
+//! Before a run with `--execute` it pre-caches ([`precache`]): the game's
+//! shaders translated (when this `victory.exe` has not translated them yet),
+//! then the pipelines earlier runs recorded built into the NVIDIA driver's
+//! cache (`warm --used`, which skips those already made for this driver).
 //!
 //! Nothing is applied when the environment already carries a setting other
 //! than those paths (scripts\play.ps1 or the VI-BR launcher chose the run), or
 //! with `VICTORY_BUILTIN_PROFILE=0`. `--set` still wins: it is applied after.
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
@@ -30,11 +39,21 @@ const NEUTRAL: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_KEYS",
     "VICTORY_BUILTIN_PROFILE",
+    "VICTORY_PRECACHE",
+    "VICTORY_PRECACHE_JOBS",
 ];
+
+/// Set when [`apply`] applied the built-in profile.
+static APPLIED: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process runs with the built-in profile.
+pub(crate) fn applied() -> bool {
+    APPLIED.load(Ordering::Relaxed)
+}
 
 /// The switches of the built-in run: `Some(value)` to set, `None` to leave
 /// out (a profile's empty value takes a base switch away).
-pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
+pub(crate) fn settings() -> BTreeMap<String, Option<String>> {
     let base: Value = serde_json::from_str(BASE_JSON).expect("apps/vi-launcher/base.json");
     let options: Value = serde_json::from_str(OPTIONS_JSON).expect("scripts/launcher/options.json");
     let mut out = BTreeMap::new();
@@ -56,20 +75,12 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
     };
     // The performance panel, on by default in the launcher.
     add(&option("performance_panel")["on"]["env"]);
-    if series_x {
-        let profile = option("profile");
-        if let Some(x) = profile["values"].as_array().and_then(|v| v.iter().find(|c| c["value"] == "series-x")) {
-            add(&x["effect"]["env"]);
-        }
-        add(&option("rtx_3080")["on"]["env"]);
+    let profile = option("profile");
+    if let Some(x) = profile["values"].as_array().and_then(|v| v.iter().find(|c| c["value"] == "series-x")) {
+        add(&x["effect"]["env"]);
     }
+    add(&option("rtx_3080")["on"]["env"]);
     out
-}
-
-/// Whether the arguments ask for the Series S profile (`--console series-s`
-/// or `--console=series-s`); every other run is the Series X one.
-fn series_s(args: &[String]) -> bool {
-    args.windows(2).any(|w| w[0] == "--console" && w[1] == "series-s") || args.iter().any(|a| a == "--console=series-s")
 }
 
 /// Applies the built-in run to the process environment when nothing else
@@ -88,16 +99,92 @@ pub(crate) unsafe fn apply() -> Option<usize> {
     if chosen {
         return None;
     }
-    let args: Vec<String> = std::env::args().collect();
     let mut set = 0;
-    for (k, v) in settings(!series_s(&args)) {
+    for (k, v) in settings() {
         if let Some(v) = v {
             // SAFETY: forwarded from this function's contract.
             unsafe { std::env::set_var(k, v) };
             set += 1;
         }
     }
+    APPLIED.store(true, Ordering::Relaxed);
     Some(set)
+}
+
+/// The stamp beside the shader cache: which `victory.exe` translated the
+/// game's shaders, and from which game folder.
+fn shaders_stamp(me: &Path, game_dir: &Path) -> String {
+    let meta = std::fs::metadata(me).ok();
+    let modified = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    format!("{} {} {}", meta.map_or(0, |m| m.len()), modified, game_dir.display())
+}
+
+/// Processes for the warm-up: 4 on a 32 GB PC (each builds pipelines in its
+/// own process; XSEmu says VIctory's warm-up at its default wants 64 GB), or
+/// `VICTORY_PRECACHE_JOBS`.
+fn warm_jobs() -> usize {
+    std::env::var("VICTORY_PRECACHE_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(4)
+}
+
+/// Runs one pre-cache step as a child of this executable; a failure is
+/// reported and the run goes on (whatever is missing is made at first use).
+fn step(me: &Path, what: &str, args: &[&OsStr]) -> bool {
+    eprintln!("victory-3080: pre-cache: {what}...");
+    match Command::new(me).args(args).status() {
+        Ok(s) if s.success() => true,
+        Ok(s) => {
+            eprintln!("victory-3080: pre-cache: {what} ended with {s}; the run goes on");
+            false
+        }
+        Err(e) => {
+            eprintln!("victory-3080: pre-cache: {what} could not start ({e}); the run goes on");
+            false
+        }
+    }
+}
+
+/// Pre-caches before a run of `exe`: its folder's shaders translated once per
+/// `victory.exe`, then the recorded pipelines built for the NVIDIA driver.
+/// `VICTORY_PRECACHE=0` skips it.
+pub(crate) fn precache(exe: &Path) {
+    if std::env::var_os("VICTORY_PRECACHE").is_some_and(|v| v == "0") {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let Ok(cfg) = victory_core::Config::load() else { return };
+    let game_dir = exe.parent().unwrap_or(Path::new("."));
+    let _ = std::fs::create_dir_all(&cfg.cache_dir);
+    let stamp_file = cfg.cache_dir.join("victory-3080-shaders.txt");
+    let stamp = shaders_stamp(&me, game_dir);
+    if std::fs::read_to_string(&stamp_file).ok().as_deref().map(str::trim) == Some(stamp.as_str()) {
+        eprintln!("victory-3080: pre-cache: shaders already translated by this build");
+    } else if step(
+        &me,
+        "translating the game's shaders (minutes, once per build)",
+        &[OsStr::new("shaders"), game_dir.as_os_str()],
+    ) {
+        let _ = std::fs::write(&stamp_file, &stamp);
+    }
+    let pipelines = cfg.cache_dir.join("pipelines");
+    let recorded = |name: &str| std::fs::metadata(pipelines.join(name)).is_ok_and(|m| m.len() > 0);
+    if !(recorded("known-pipelines.bin") && recorded("early-pipelines.txt")) {
+        eprintln!("victory-3080: pre-cache: no pipelines recorded yet; this run records them and the next one builds them");
+        return;
+    }
+    let jobs = warm_jobs().to_string();
+    step(
+        &me,
+        "building recorded pipelines into the NVIDIA driver cache",
+        &[OsStr::new("warm"), OsStr::new("--used"), OsStr::new("--jobs"), OsStr::new(&jobs)],
+    );
 }
 
 #[cfg(test)]
@@ -105,8 +192,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn series_x_is_the_3080_profile() {
-        let s = settings(true);
+    fn the_3080_profile() {
+        let s = settings();
         assert_eq!(s["VICTORY_COMPOSE_SIZE"].as_deref(), Some("2560x1440"));
         assert_eq!(s["VICTORY_RENDER_SCALE"].as_deref(), Some("0.75"));
         assert_eq!(s["VICTORY_WAVE_WIDE_FALLBACK"].as_deref(), Some("1"));
@@ -118,20 +205,16 @@ mod tests {
     }
 
     #[test]
-    fn series_s_is_the_base_run() {
-        let s = settings(false);
-        assert_eq!(s["VICTORY_AMBIENT_OUTSIDE"].as_deref(), Some("1:0.16"));
-        assert!(!s.contains_key("VICTORY_COMPOSE_SIZE"));
-        assert!(!s.contains_key("VICTORY_RENDER_SCALE"));
-        assert_eq!(s["VICTORY_THIN"].as_deref(), Some("1"));
+    fn the_pipeline_book_is_on() {
+        // warm --used builds what runs with the book write down.
+        assert_eq!(settings()["VICTORY_PIPELINE_BOOK"].as_deref(), Some("1"));
     }
 
     #[test]
-    fn the_console_argument() {
-        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert!(series_s(&a(&["victory", "run", "x.exe", "--execute", "--console", "series-s"])));
-        assert!(series_s(&a(&["victory", "run", "x.exe", "--console=series-s"])));
-        assert!(!series_s(&a(&["victory", "run", "x.exe", "--console", "series-x"])));
-        assert!(!series_s(&a(&["victory", "shaders", "D:\\game"])));
+    fn the_shaders_stamp_names_the_build_and_the_game() {
+        let me = std::env::current_exe().unwrap();
+        let a = shaders_stamp(&me, Path::new(r"D:\a"));
+        assert_eq!(a, shaders_stamp(&me, Path::new(r"D:\a")));
+        assert_ne!(a, shaders_stamp(&me, Path::new(r"D:\b")));
     }
 }

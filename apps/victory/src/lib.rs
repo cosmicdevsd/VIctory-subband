@@ -243,7 +243,7 @@ pub fn main() -> Result<()> {
     let cli = Cli::parse();
     // SAFETY: still one thread; nothing has read the settings yet.
     if let Some(n) = unsafe { profile::apply() } {
-        eprintln!("victory: built-in RTX 3080 profile, {n} switches (VICTORY_BUILTIN_PROFILE=0 turns it off)");
+        eprintln!("victory-3080: built-in RTX 3080 profile (Series X), {n} switches (VICTORY_BUILTIN_PROFILE=0 turns it off)");
     }
     for pair in &cli.set {
         let (name, value) = pair
@@ -299,9 +299,19 @@ pub fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
-            console,
+            mut console,
             title_args,
         } => {
+            if profile::applied() {
+                // This build is Series X only.
+                if matches!(console, Console::SeriesS) {
+                    eprintln!("victory-3080: Series X only; running as a Series X");
+                }
+                console = Console::SeriesX;
+                if execute {
+                    profile::precache(&exe);
+                }
+            }
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
