@@ -10644,13 +10644,46 @@ Corner corner(uint i : SV_VertexID) {
     c.uv = origin + p * extent;
     return c;
 }
+// A NaN or infinite channel comes out as 1 rather than whatever the
+// conversion to the back buffer makes of it (black for a NaN: black specks,
+// a black sun); a finite one is held to 0..1 when the back buffer is UNORM
+// (which the blend would otherwise see unclamped) and kept as it is in a
+// float back buffer, whose HDR range is the picture's. Tested in integer
+// arithmetic so the driver cannot fold the test away.
+float clean1(float x, bool held) {
+#if CLEAN
+    if ((asuint(x) & 0x7FFFFFFFu) >= 0x7F800000u) return 1.0;
+#endif
+    return held ? saturate(x) : x;
+}
 [RootSignature(RS)]
 float4 layer(Corner c) : SV_Target {
     float4 colour = plane.Sample(smooth, c.uv);
+#if CLEAN
+    colour = float4(clean1(colour.r, UNORM), clean1(colour.g, UNORM), clean1(colour.b, UNORM), clean1(colour.a, true));
+#endif
     colour.a = max(colour.a, solid);
     return colour;
 }
 "#;
+
+/// Whether [`COMPOSE`] keeps a NaN or infinite channel of a plane from
+/// reaching the back buffer, where a NaN comes out black (black specks, a
+/// black sun): such a channel is shown as 1 and a finite one held to the
+/// back buffer's range (`VICTORY_COMPOSE_NAN=0`: planes shown as they are).
+/// From tn1 2e855b0f5 (aki-gta6/aki-runtime 33c21b9 via ProjectLeonida/mandy
+/// a8d2f48).
+fn compose_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
+}
+
+/// [`COMPOSE`] for a back buffer of `format`, with what [`compose_clean`]
+/// chose and whether the format is UNORM defined ahead of it.
+fn compose_source(format: DXGI_FORMAT) -> String {
+    let unorm = format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+    format!("#define CLEAN {}\n#define UNORM {}\n{COMPOSE}", u8::from(compose_clean()), u8::from(unorm))
+}
 
 /// The compose pass's root signature and pipeline for a back buffer of
 /// `format`, made when first needed (`None`: the host refused).
@@ -10663,8 +10696,9 @@ fn compose_pipeline(format: DXGI_FORMAT) -> Option<PlanePipeline> {
     let make = || -> windows::core::Result<PlanePipeline> {
         use windows::core::s;
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(COMPOSE, s!("corner"), s!("vs_5_1"))?;
-        let ps = compile(COMPOSE, s!("layer"), s!("ps_5_1"))?;
+        let source = compose_source(format);
+        let vs = compile(&source, s!("corner"), s!("vs_5_1"))?;
+        let ps = compile(&source, s!("layer"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -10752,6 +10786,25 @@ fn a_plane_is_shown_whole_unless_a_part_inside_it_is_named() {
     assert_eq!(shown_part(Some([0, 0, 0, 0]), 1920, 1080), [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(shown_part(Some([8, 8, 4, 4]), 1920, 1080), [0.0, 0.0, 1.0, 1.0]);
     assert_eq!(shown_part(Some([0, 0, 3840, 2160]), 1920, 1080), [0.0, 0.0, 1.0, 1.0]);
+}
+
+/// The compose pass compiles for a UNORM back buffer and a float one, with
+/// the NaN clamp and without it (the system's compiler only, no device).
+#[cfg(test)]
+#[test]
+fn the_compose_pass_compiles_in_every_form() {
+    use windows::core::s;
+    for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+        let unorm = u8::from(format != DXGI_FORMAT_R16G16B16A16_FLOAT);
+        for clean in [0, 1] {
+            let source = format!("#define CLEAN {clean}\n#define UNORM {unorm}\n{COMPOSE}");
+            for (entry, target) in [(s!("corner"), s!("vs_5_1")), (s!("layer"), s!("ps_5_1"))] {
+                let code = compile(&source, entry, target).unwrap_or_else(|e| panic!("{format:?} {clean}: {e}"));
+                assert!(!code.is_empty());
+            }
+        }
+    }
+    assert!(compose_source(DXGI_FORMAT_R16G16B16A16_FLOAT).contains("#define UNORM 0"));
 }
 
 #[cfg(test)]

@@ -128,6 +128,8 @@ fn build() -> [u8; 32] {
             "VICTORY_HALVES_LANE",
             // Whether the water light's tile lists take a slot a lane on 32-lane hosts.
             "VICTORY_WATER_TILE_SLOTS",
+            // Whether pixel colour outputs are held to the console's HDR range.
+            "VICTORY_HDR_CLAMP",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
