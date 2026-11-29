@@ -46,11 +46,29 @@ Este fork tem um alvo só: **placa NVIDIA de 8 GB com ondas de 32 lanes**
 ter a sua própria cópia. Nada aqui tem ligação com o desenvolvedor ou a
 editora do jogo, nem é aprovado por eles.
 
-## Onde está (2026-11-27)
+## Onde está (2026-11-29)
 
 **Jogável da abertura ao prólogo da Lucia na prisão** (a cela, o corredor, a sala comum, o
 escritório da conselheira) **e dali até a primeira missão em mundo aberto (o barco)**, com
-o jogador no controle, no perfil Series S.
+o jogador no controle.
+
+Dois jeitos de jogar agora, na mesma placa de 8 GB:
+
+- **Perfil Series S** (o padrão): cerca de 27 a 30 fps (números abaixo), imagem mais mole.
+- **Perfil Series X com DLSS Qualidade** (`VICTORY_DLSS=quality`: 1706x960 por dentro,
+  2560x1440 na saída): cerca de **18 a 19 fps** na prisão e no barco, imagem bem mais
+  nítida, a placa dentro do orçamento. Medido na noite de 28/11 em
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### Estado por área
+
+| Área | Onde está | Como foi medido |
+|---|---|---|
+| Shaders | **25.985 de 25.985 traduzidos (100%)** | `victory shaders` sobre os arquivos de shader do jogo: nenhum recusado desde os pull requests de geometry shader (#22, #23) |
+| Shaders exatos em placas de 32 lanes | o fallback wave-wide traz de volta os programas wave64 do console que nenhuma outra forma traduzia (sondas de tela, classificação de sombra e decal, resolves de TAA e reflexo), `VICTORY_WAVE_WIDE_FALLBACK=1`, ainda não é o padrão | portado do trustno1-coder/VIctory-NVIDIA `9bba2a208`; o autor conta 77 de 79 desses programas |
+| Texturas | **212 de 227 casos de layout batem com os do próprio GDK (93%)** com `VICTORY_XG_GDK_LAYOUT=1`; os consertos de 8 GB (sem preto por um quadro, borrado em vez de preto com a placa cheia, texturas pequenas à parte) atrás das suas chaves | cada caso comparado com a biblioteca de texturas do GDK instalado |
+| Ray tracing | o ray tracing do próprio jogo roda (`-RayTracing`), mas abaixo de 1 fps numa placa de 8 GB; **ray tracing nativo: 0 das 5 etapas** | a prisão, 28/11 |
+| Estabilidade | **8 das 10 rodadas** de 28 a 29/11 que chegaram ao mundo (5 a 10 minutos cada) **terminaram sem queda**; as 2 quedas são do próprio jogo em `+0x4e9b54a` (issue 31), as duas com DLSS pedido antes dos últimos consertos dele | os logs das rodadas |
 
 **Vídeo** (NVIDIA RTX 4060 Ti 8 GB, a caminhada na prisão com o fps na tela; gravado em
 26/11, antes dos ganhos abaixo): <https://youtu.be/HI7cEpJPhP4>

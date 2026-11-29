@@ -17,6 +17,29 @@ nobody else has reproduced these yet.
 - **Noise:** two runs of the same build differ by about 1.5 fps, so a difference smaller than
   that says nothing. Most rows are one run each.
 
+## Series X profile, the night of 28 to 29 Nov
+
+Same PC. `--console series-x`, no ray tracing, the scenes above (the boat: 70 s driving after
+the cutscene; the prison: the prologue's cutscene from the cell's save). Every row is one run.
+**The runs from 23:50 on share the CPU with agents compiling the next changes**, so their
+frame rates are a little low; the picture columns are not affected.
+
+| Build and settings | Scene | fps (lowest line) | Card memory, in use of the budget | Notes |
+|---|---|---|---|---|
+| Series S (`main`, 27 Nov), for reference | the boat | 28.7 to 29.1 (28.2) | | the "clay" picture: 720p inside |
+| Series X before the night (`dev`) | the boat | 5.4 (1.3) | 7,573 of 6,574 MB | the card far over its budget |
+| Series X, the picture composed at 1920x1080 and the scene at half its size, texture pool trimmed (`VICTORY_COMPOSE_SIZE=1920x1080`, `VICTORY_RENDER_SCALE=0.5`, `VICTORY_POOL_GAPS_PERCENT=25`, `VICTORY_POOL_TRIM=1`) | the boat | 17.4 to 18.7 (13.0) | 6,947 of 6,846 MB | `teste/junto-v2` |
+| The same with every fix of the night on: the indirect light estimated from the frame (`VICTORY_AMBIENT=0.8`), the wave-wide fallback, the ported shader fixes, the 8 GB texture fixes | the boat | 17.8 (10.9) | 6,873 of 6,756 MB | no square patches in the wake any more |
+| The same | the prison | 20.2 (19.8) | 6,779 of 6,846 MB | the window's light on Lucia and her hair, no black patches |
+| The same, with DLSS Quality instead of the half-size scene: 1706x960 inside, 2560x1440 out (`VICTORY_DLSS=quality`) | the boat | 19.0 (14.9) | 6,622 of 6,904 MB | DLSS upscaled every frame; a sharper picture at the same rate |
+| The same | the prison | 18.0 (15.2) | 6,957 of 6,864 MB | the submissions' preparation is 35 to 41 ms a frame: the limit |
+| The same at a 1080p output with DLSS Frame Generation (`VICTORY_DLSS_OUTPUT=1080p`, `VICTORY_FRAMEGEN=1`) | the boat | 14.9 (10.9) | 6,821 of 6,885 MB | frame generation made no frame ("out of VRAM") and DLSS failed at the 1080p output: not usable yet |
+| trustno1-coder/VIctory-NVIDIA `568c5e5d2` with its own launcher's defaults (`play-foxhound.ps1`: Series X, 1440p, DLSS Quality, no frame cap) | the prison | 2 to 5 | | preparation 87 to 106 ms and copies back 41 to 64 ms a frame on this PC; its first start of a new build is slow by its README |
+
+**Stability that night:** 2 of the 10 runs that reached the world ended in the title's own
+crash at `+0x4e9b54a` (issue 31), both with DLSS asked for, before the DLSS path's last fixes;
+the 3 DLSS runs of the final build did not crash.
+
 ## Frame rate, before and after
 
 | Change (commit) | Scene | Before | After |
