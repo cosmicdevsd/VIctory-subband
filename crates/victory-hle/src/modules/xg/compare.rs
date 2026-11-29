@@ -1,6 +1,8 @@
 //! Compare the title-facing XG layout with an installed Scarlett GDK.
 //! Set `VICTORY_XG_DLL` to the DLL's path and run
 //! `cargo test -p victory-hle --lib compare_gdk_layouts -- --ignored --nocapture`.
+//! With `VICTORY_XG_GDK_LAYOUT=1` the comparison exercises the corrected
+//! HLE layout fields.
 
 use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
