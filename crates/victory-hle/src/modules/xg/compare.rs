@@ -188,6 +188,27 @@ fn cases() -> Vec<ResourceDesc> {
             });
         }
     }
+    // A mode can exist in the SDK enum without being a Scarlett texture
+    // layout. Use ordinary sizes and other formats to check that boundary.
+    for (dimension, format, width, height, depth_or_array) in [
+        (3, 28, 64, 64, 1),
+        (3, 10, 1920, 1080, 1),
+        (3, 61, 128, 128, 6),
+        (3, 98, 256, 256, 1),
+        (TEXTURE_3D, 28, 32, 32, 8),
+        (TEXTURE_3D, 10, 129, 65, 9),
+    ] {
+        cases.push(ResourceDesc {
+            dimension,
+            format,
+            width,
+            height,
+            depth_or_array,
+            mips: 1,
+            layout: SWIZZLED | Swizzle::SW_4KB_R_X.0,
+            ..base
+        });
+    }
     cases
 }
 
@@ -205,6 +226,21 @@ fn difference<T: std::fmt::Debug + PartialEq>(
 macro_rules! fields {
     ($diff:expr, $prefix:expr, $ours:expr, $gdk:expr; $($field:ident),+ $(,)?) => {
         $(difference($diff, &format!("{}{}", $prefix, stringify!($field)), $ours.$field, $gdk.$field);)+
+    }
+}
+
+fn mip_count(plane: &PlaneOut) -> usize {
+    (plane.standard_mips as usize + plane.tail_mips as usize).min(plane.mips.len())
+}
+
+fn report_extra_plane(differences: &mut Vec<String>, index: usize, side: &str, plane: &PlaneOut) {
+    differences.push(format!(
+        "plane[{index}] only in {side}: usage {}, size {}, offset {}, alignment {}, slice size {}, element bytes {}, standard mips {}, tail mips {}",
+        plane.usage, plane.size, plane.offset, plane.alignment, plane.slice_size,
+        plane.element_bytes, plane.standard_mips, plane.tail_mips,
+    ));
+    for (index, mip) in plane.mips[..mip_count(plane)].iter().enumerate() {
+        differences.push(format!("  mip[{index}]: {mip:?}"));
     }
 }
 
@@ -243,44 +279,42 @@ fn compare(desc: &ResourceDesc, create: Create) -> (Vec<String>, bool) {
     }
     fields!(&mut differences, "", ours, gdk; size, alignment, mips, planes, dimension);
     let computer = computer(ours_obj.0.as_ptr());
-    let common_planes = ours.planes.min(gdk.planes) as usize;
-    for (label, layout) in [("ours", &ours), ("GDK", &gdk)] {
-        for (p, plane) in layout
-            .plane
+    let mut matched = [false; 4];
+    let native_planes = &gdk.plane[..gdk.planes as usize];
+    for (p, (ours, plane)) in ours.plane.iter().zip(&computer.texture.planes).enumerate() {
+        // Hi-Z can precede the depth data in the GDK layout. Compare the
+        // corresponding data planes and also report any change of index.
+        let Some((native_index, gdk)) = native_planes
             .iter()
             .enumerate()
-            .take(layout.planes as usize)
-            .skip(common_planes)
-        {
-            differences.push(format!(
-                "plane[{p}] only in {label}: usage {}, size {}, offset {}, alignment {}, slice size {}",
-                plane.usage, plane.size, plane.offset, plane.alignment, plane.slice_size,
-            ));
-        }
-    }
-    for (p, ((ours, gdk), plane)) in ours
-        .plane
-        .iter()
-        .zip(&gdk.plane)
-        .zip(&computer.texture.planes)
-        .take(common_planes)
-        .enumerate()
-    {
+            .find(|(i, gdk)| !matched[*i] && ours.usage == gdk.usage)
+        else {
+            report_extra_plane(&mut differences, p, "ours", ours);
+            continue;
+        };
+        matched[native_index] = true;
         let prefix = format!("plane[{p}].");
+        difference(&mut differences, &format!("{prefix}index"), p, native_index);
         fields!(&mut differences, prefix, ours, gdk;
-            usage, size, slice_size, offset, alignment, element_bytes, standard_mips, tail_mips);
+            size, slice_size, offset, alignment, element_bytes, standard_mips, tail_mips);
         let slice_strides = (ours.slice_size, gdk.slice_size);
+        let shared_mips = mip_count(ours).min(mip_count(gdk));
+        for (side, plane) in [("ours", ours), ("GDK", gdk)] {
+            for (m, mip) in plane
+                .mips
+                .iter()
+                .enumerate()
+                .take(mip_count(plane))
+                .skip(shared_mips)
+            {
+                differences.push(format!("{prefix}mip[{m}] only in {side}: {mip:?}"));
+            }
+        }
         for (m, (ours, gdk)) in ours
             .mips
             .iter()
             .zip(&gdk.mips)
-            .take(
-                plane
-                    .layout
-                    .mips
-                    .len()
-                    .min(gdk.standard_mips as usize + gdk.tail_mips as usize),
-            )
+            .take(shared_mips)
             .enumerate()
         {
             let prefix = format!("{prefix}mip[{m}].");
@@ -289,8 +323,9 @@ fn compare(desc: &ResourceDesc, create: Create) -> (Vec<String>, bool) {
                 texels, depth_or_array, samples, swizzle, bank_rotation, slice_depth, in_tail,
                 tail_position);
             // SAFETY: the plane and mip are present on both implementations.
-            let offset =
-                unsafe { (gdk_obj.vtable().mip_offset)(gdk_obj.0.as_ptr(), p as u32, m as u32) };
+            let offset = unsafe {
+                (gdk_obj.vtable().mip_offset)(gdk_obj.0.as_ptr(), native_index as u32, m as u32)
+            };
             difference(
                 &mut differences,
                 &format!("{prefix}resource_offset"),
@@ -316,7 +351,7 @@ fn compare(desc: &ResourceDesc, create: Create) -> (Vec<String>, bool) {
                     let offset = unsafe {
                         (gdk_obj.vtable().element_offset)(
                             gdk_obj.0.as_ptr(),
-                            p as u32,
+                            native_index as u32,
                             m as u32,
                             0,
                             0,
@@ -335,6 +370,13 @@ fn compare(desc: &ResourceDesc, create: Create) -> (Vec<String>, bool) {
                 }
             }
         }
+    }
+    for (p, plane) in native_planes
+        .iter()
+        .enumerate()
+        .filter(|(p, _)| !matched[*p])
+    {
+        report_extra_plane(&mut differences, p, "GDK", plane);
     }
     (differences, true)
 }
