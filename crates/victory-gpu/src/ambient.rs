@@ -682,12 +682,13 @@ fn drop_violet() -> bool {
     *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_DROP_VIOLET").is_ok_and(|v| v.trim() == "1"))
 }
 
-/// Whether the raise gives no light for a probe the resolve left as a NaN,
-/// an infinity or below zero, and drops such a value the title left in the
-/// light image (`VICTORY_AMBIENT_SCRUB=0`: kept, as before). A NaN passes
-/// every bound the raise puts on it (comparisons with it fail) and reaches
-/// the light image as itself, a speck the title's later passes smear. From
-/// tn1 e1681b6c2.
+/// Whether the raise gives no light for a channel the resolve left as a
+/// NaN, an infinity or below zero, and drops such a channel the title left
+/// in the light image (`VICTORY_AMBIENT_SCRUB=0`: kept, as before). A NaN
+/// passes every bound the raise puts on it (comparisons with it fail) and
+/// reaches the light image as itself, a speck the title's later passes
+/// smear. Channel by channel, so one bad channel does not take the others'
+/// light with it. From tn1 e1681b6c2 and 3e803d883.
 fn scrub() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
     *SET.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SCRUB").is_none_or(|v| v != "0"))
@@ -1342,10 +1343,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * share_of_estimate * open;
 #if SCRUB
-    // (VICTORY_AMBIENT_SCRUB) A probe the resolve left as a NaN, an infinity
-    // or below zero gives no light rather than passing the floor's
-    // comparison (which a NaN fails) and the max below.
-    if (any(isnan(found)) || any(isinf(found)) || any(found < 0.0)) found = 0.0;
+    // (VICTORY_AMBIENT_SCRUB) A channel the resolve left as a NaN, an
+    // infinity or below zero gives no light rather than passing the floor's
+    // comparison (which a NaN fails) and the max below; the other channels
+    // keep theirs, so one bad channel does not leave a black speck.
+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
 #endif
     // Never under the least light asked for (estimate:<share>:<least>).
     float3 floor_light = float3(1.0, 0.98, 0.94) * least_light * open * key_here;
@@ -1359,7 +1361,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (dot(found, LUMA) < dot(floor_light, LUMA)) found = floor_light;
     float3 was = unpack(light[p]);
 #if SCRUB
-    if (any(isnan(was)) || any(isinf(was)) || any(was < 0.0)) was = 0.0;
+    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
 #endif
     // (VICTORY_AMBIENT_DROP_VIOLET) Leftovers of other memory: magenta (green
     // far under red and blue), and the bluer kind the first leaves as a faint
