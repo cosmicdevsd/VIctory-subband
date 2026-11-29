@@ -1381,6 +1381,13 @@ fn code_table_trim_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_TRIM").is_some_and(|v| v == "1"))
 }
 
+/// Whether scalar min/max put the operand comparison in SCC. A branch or
+/// conditional select after either instruction tests which operand won.
+fn scalar_min_max_scc_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCALAR_MIN_MAX_SCC").is_some_and(|v| v == "1"))
+}
+
 /// Where a program's constant table starts in its code: where its instructions end,
 /// unless a load at a fixed offset reads below that (then at `lowest`, the lowest offset
 /// any load or descriptor names). The program's constants follow its instructions, and a
@@ -6610,8 +6617,8 @@ impl<'a> Lower<'a> {
                     "s_min_i32" => pred::SLT,
                     _ => pred::SGT,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                (self.s.m.select(c, t, a, b), None)
+                let first_wins = self.s.m.cmp(c, p, a, b);
+                (self.s.m.select(c, first_wins, a, b), scalar_min_max_scc_on().then_some(first_wins))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;

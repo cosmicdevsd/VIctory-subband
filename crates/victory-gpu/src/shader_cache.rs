@@ -92,6 +92,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_ATOMICS",
             "VICTORY_F16_NEAREST",
             "VICTORY_SDWA_SEXT",
+            "VICTORY_SCALAR_MIN_MAX_SCC",
             "VICTORY_CODE_TABLE_TRIM",
             "VICTORY_WAVE_ENTRY_SKIPS",
             "VICTORY_HELPER_OWN",
