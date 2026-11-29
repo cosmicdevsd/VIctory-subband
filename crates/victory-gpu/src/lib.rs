@@ -19,6 +19,8 @@
 mod ambient;
 #[cfg(windows)]
 mod bake;
+#[cfg(windows)]
+mod bake_keep;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub mod console;
@@ -52,6 +54,9 @@ mod port_journal;
 #[cfg(windows)]
 mod land;
 pub mod list;
+pub mod load_hold;
+#[cfg(windows)]
+mod lutwatch;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -63,6 +68,8 @@ mod popwatch;
 #[cfg(windows)]
 mod primitive;
 pub mod query;
+#[cfg(windows)]
+mod ram;
 pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
@@ -91,6 +98,8 @@ mod texture;
 pub mod timeline;
 #[cfg(windows)]
 pub mod titlewrite;
+#[cfg(windows)]
+pub mod truth;
 #[cfg(windows)]
 pub mod titletime;
 #[cfg(windows)]

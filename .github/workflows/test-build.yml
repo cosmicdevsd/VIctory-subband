@@ -23,6 +23,7 @@ env:
 
 jobs:
   engine:
+    name: Engine (victory.exe)
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -40,7 +41,7 @@ jobs:
           $sha = '${{ github.event.pull_request.head.sha || github.sha }}'.Substring(0, 9)
           $what = if ('${{ github.event.pull_request.number }}') { 'pr-${{ github.event.pull_request.number }}' } else { '${{ github.ref_name }}' -replace '[^A-Za-z0-9._-]', '-' }
           "artifact=victory-dev-$what-$sha" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.name.outputs.artifact }}
           path: |

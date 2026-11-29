@@ -1199,6 +1199,79 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
+/// Whether draws say why a view they read has no host resource
+/// (`crate::draw`'s `note_empty`); `VICTORY_EMPTY_VIEW_LOG=1`, off by
+/// default.
+pub(crate) fn empty_view_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EMPTY_VIEW_LOG").is_some_and(|v| v == "1"))
+}
+
+/// Why the host could not make `view` (what [`make`] needs and found
+/// missing), in words for the log. Looks only; makes nothing.
+fn why_unmade(view: &View) -> String {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(r, desc) | View::Unordered(r, _, desc) => {
+            let unordered = matches!(view, View::Unordered(..));
+            let this = *r as crate::object::This;
+            if let Some((_, len)) = crate::resource::buffer_bytes(this) {
+                return if desc.is_none() {
+                    format!("a view of a buffer of {len} bytes without a description")
+                } else {
+                    format!("a view of a buffer of {len} bytes the host refused (range or format)")
+                };
+            }
+            let texture = if unordered {
+                crate::resource::host_resource(this).cloned()
+            } else {
+                crate::resource::host_copy(this).map(|copy| copy.texture.clone())
+            };
+            let Some(texture) = texture else {
+                return format!(
+                    "the title's resource {r:#x} has no host copy (a texture not uploaded yet, or one the host never made)"
+                );
+            };
+            let mut format = desc.as_ref().map(|d| DXGI_FORMAT(d[0] as i32));
+            // SAFETY: a live resource.
+            let own = unsafe { texture.GetDesc() }.Format.0;
+            if !fits(&texture, format.as_mut(), unordered) {
+                return format!(
+                    "the host refuses this view of the texture: view format {}, texture format {own}",
+                    desc.map_or(0, |d| d[0])
+                );
+            }
+            "the view can be made now: the slot was left null (made later, or made null again when its memory went)".into()
+        }
+        View::Placed(unordered, resource, desc) if resource[0] != BUFFER => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if *unordered {
+                format!("unordered access to a texture placed at {address:#x} is not mirrored")
+            } else if address == 0 {
+                format!(
+                    "a texture view of placed memory at address 0: the title named no memory yet (view format {})",
+                    desc[0]
+                )
+            } else if crate::resource::texture_at_made(address, resource).is_none() {
+                format!("no texture the host knows at {address:#x} (view format {})", desc[0])
+            } else {
+                format!("the texture placed at {address:#x} has no host copy yet (view format {})", desc[0])
+            }
+        }
+        View::Placed(_, resource, desc) => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            if len == 0 {
+                "a view of an empty title buffer".into()
+            } else {
+                format!("no host copy of the buffer memory at {address:#x} ({len} bytes), or a range the host refused")
+            }
+        }
+        View::Constant(address, _) => format!("no host copy of the constant buffer memory at {address:#x}"),
+        View::Sampler(_) | View::ConsoleSampler(_) => "a sampler".into(),
+    }
+}
+
 /// Buffer views left null because the host would refuse them
 /// ([`buffer_view_ok`]), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1745,6 +1818,30 @@ impl HostHeap {
     /// view.
     fn null_sampler(&self, index: u32) {
         null_sampler(self.at(index));
+        self.put(index);
+    }
+
+    /// A plain trilinear sampler at slot `index` of a sampler heap, for a
+    /// slot without a view that a program reads a 3D texture with
+    /// (`VICTORY_NULL_SAMPLER_3D_LINEAR=1`). It stays until the title
+    /// writes the slot (or lets go of what it held).
+    pub(crate) fn linear_sampler(&self, index: u32) {
+        let Some(host) = host() else { return };
+        if !self.sampler || index >= self.count() {
+            return;
+        }
+        let desc = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        // SAFETY: a slot of a sampler heap of ours.
+        unsafe { host.device.CreateSampler(&desc, self.at(index)) };
         self.put(index);
     }
 }
@@ -3021,6 +3118,20 @@ impl HostHeap {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Why slot `index`, which a draw reads as the title's `view` (none:
+    /// the title slot holds no view of ours), views no host resource; none
+    /// if it views one ([`empty_view_log`]).
+    pub(crate) fn why_empty(&self, index: u32, view: Option<&View>) -> Option<String> {
+        let held = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if held {
+            return None;
+        }
+        Some(match view {
+            None => "the title slot holds no view of ours (never written, or its resource was released)".into(),
+            Some(view) => why_unmade(view),
+        })
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
@@ -3141,8 +3252,9 @@ impl HostHeap {
     /// computes from wrong data reads it through there. The list's scratch
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
-    /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
-    pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+    /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before. Nor without
+    /// `hold`: the caller keeps the buffer alive for good.
+    pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, hold: bool) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3180,7 +3292,7 @@ impl HostHeap {
         self.twin_made(index, twin.is_some());
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        self.keep(index, (holds && hold).then(|| buffer.clone()));
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
@@ -4378,7 +4490,28 @@ fn make_twinned(
                 // and has memory, if the title's view starts before it (a
                 // level without memory reads zeros: a black texture). The
                 // title's own view mostly starts there already.
-                if let Some(first) = crate::resource::first_shown(resource)
+                // `VICTORY_TEX_TRUTH` counts the view against the texture's
+                // first level the title still holds pages for, and
+                // `VICTORY_CLAMP_RESIDENT` (off) starts it there (`crate::truth`).
+                let resident = if crate::truth::wanted() {
+                    let (most, min_lod) = match desc.as_ref().map(|d| (d.ViewDimension, d)) {
+                        // SAFETY: the member `ViewDimension` names.
+                        Some((D3D12_SRV_DIMENSION_TEXTURE2D, d)) => unsafe {
+                            (d.Anonymous.Texture2D.MostDetailedMip, d.Anonymous.Texture2D.ResourceMinLODClamp)
+                        },
+                        // SAFETY: as above.
+                        Some((D3D12_SRV_DIMENSION_TEXTURE2DARRAY, d)) => unsafe {
+                            (d.Anonymous.Texture2DArray.MostDetailedMip, d.Anonymous.Texture2DArray.ResourceMinLODClamp)
+                        },
+                        // Other dimensions, and a view without a description
+                        // (its dimension is the texture's), are left alone.
+                        _ => (u32::MAX, 0.0),
+                    };
+                    (most != u32::MAX).then(|| crate::truth::view_made(resource, most, min_lod)).flatten()
+                } else {
+                    None
+                };
+                if let Some(first) = crate::resource::first_shown(resource).into_iter().chain(resident).max()
                     && first > 0
                 {
                     // SAFETY: a live resource.
@@ -4405,6 +4538,19 @@ fn make_twinned(
                     // SAFETY: a live resource.
                     let own_mips = u32::from(unsafe { texture.GetDesc() }.MipLevels);
                     from_base(desc, copy.base, own_mips);
+                }
+                // VICTORY_VIEW_CHECK=1 (off by default): the view fitted to
+                // the host copy, or left null if it cannot be.
+                if super::viewcheck::on()
+                    && let Some(desc) = &mut desc
+                {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    let before = *desc;
+                    let verdict = super::viewcheck::shader_view(&own, desc);
+                    if !super::viewcheck::note("texture shader view", verdict, Some(&own), &before, desc) {
+                        return None;
+                    }
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -4467,6 +4613,18 @@ fn make_twinned(
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
+            // VICTORY_VIEW_CHECK=1 (off by default), as for shader views.
+            if super::viewcheck::on()
+                && let Some(desc) = &mut desc
+            {
+                // SAFETY: a live resource.
+                let own = unsafe { texture.GetDesc() };
+                let before = *desc;
+                let verdict = super::viewcheck::unordered_view(&own, desc);
+                if !super::viewcheck::note("texture unordered view", verdict, Some(&own), &before, desc) {
+                    return None;
+                }
+            }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
                 device.CreateUnorderedAccessView(
@@ -4480,17 +4638,43 @@ fn make_twinned(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            // VICTORY_VIEW_CHECK=1 (off by default): fitted to the host's
+            // limits (a sampler always can be).
+            if super::viewcheck::on() {
+                let before = desc;
+                let verdict = super::viewcheck::sampler(&mut desc);
+                super::viewcheck::note("sampler", verdict, None, &before, &desc);
+            }
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            if crate::sampler::flags_on() {
+                let flags = crate::sampler::console_flags(words);
+                if flags != 0 {
+                    crate::sampler::note_flags(flags);
+                }
+                if let (Some(desc2), Ok(device11)) = (
+                    crate::sampler::console2(words),
+                    windows::core::Interface::cast::<ID3D12Device11>(device),
+                ) {
+                    // SAFETY: a slot of our sampler heap.
+                    unsafe { device11.CreateSampler2(&desc2, at) };
+                    return Some(None);
+                }
+            }
+            let mut desc = crate::sampler::console(words);
+            if super::viewcheck::on() {
+                let before = desc;
+                let verdict = super::viewcheck::sampler(&mut desc);
+                super::viewcheck::note("console sampler", verdict, None, &before, &desc);
+            }
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(None)
@@ -5130,6 +5314,21 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// The reasons told for views of placed memory the host cannot make,
+    /// as the logs show them (a placed RGBA8 2D view at address 0).
+    #[test]
+    fn views_of_no_memory_say_why() {
+        let mut resource = [0u32; 14];
+        resource[0] = 3;
+        let mut desc = [0u32; 16];
+        desc[..3].copy_from_slice(&[28, 4, 5768]);
+        let why = why_unmade(&View::Placed(false, resource, desc));
+        assert!(why.contains("address 0"), "{why}");
+        assert!(why_unmade(&View::Placed(true, resource, desc)).contains("not mirrored"));
+        resource[0] = 1;
+        assert!(why_unmade(&View::Placed(false, resource, desc)).contains("empty title buffer"));
+    }
+
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.
     #[test]
@@ -5652,11 +5851,38 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
             assert!(alive(), "a view of {size} bytes");
         }
         // SAFETY: a live upload buffer.
-        heap.constant_at(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472);
+        heap.constant_at(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472, true);
         assert!(alive(), "a view of the list's own memory");
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
+    }
+
+    /// A constant view made without `hold` (the steps' buffers, kept for the
+    /// run: `VICTORY_STEP_BUFFERS_KEPT`) leaves the slot holding nothing, and
+    /// the buffer it held before is let go; made with it, the slot holds its
+    /// buffer, as every one did before.
+    #[test]
+    fn a_constant_view_holds_its_buffer_only_when_told() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let (a, _) = host.upload_buffer(1 << 16).expect("an upload buffer");
+        let (b, _) = host.upload_buffer(1 << 16).expect("an upload buffer");
+        use windows::core::Interface;
+        // SAFETY: live upload buffers.
+        let (ga, gb) = unsafe { (a.GetGPUVirtualAddress(), b.GetGPUVirtualAddress()) };
+        heap.constant_at(1, &a, ga, 256, true);
+        assert_eq!(heap.kept_in(1).map(|r| r.as_raw()), Some(a.as_raw()), "held when told");
+        heap.constant_at(1, &b, gb, 256, false);
+        assert!(heap.kept_in(1).is_none(), "nothing held without it");
+        heap.constant_at(1, &b, gb + 256, 256, false);
+        assert!(heap.kept_in(1).is_none());
+        heap.constant_at(1, &b, gb, 256, true);
+        assert_eq!(heap.kept_in(1).map(|r| r.as_raw()), Some(b.as_raw()));
     }
 
     /// A null 3D UAV made on the real device leaves it alive.

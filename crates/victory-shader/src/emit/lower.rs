@@ -462,6 +462,10 @@ pub(super) const LANE_MASK_EXCHANGE: Why = "a lane mask exchanged where not ever
 /// A mask with lanes outside EXEC where it is written, read as a number where the lanes that
 /// run that block are not all of the wave.
 pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+/// A lane mask (or SCC of a mask operation) the two host waves of a console wave would have to
+/// exchange in a block not every lane runs.
+/// (The same stop as [`LANE_MASK_EXCHANGE`]: the paired retry of `VICTORY_WAVE_PAIRED_MASKS` is tried after that one.)
+pub(super) const MASK_EXCHANGED: Why = LANE_MASK_EXCHANGE;
 
 pub(super) const FIRST_LANE_DIVERGENT: Why = "a first-lane read where not every lane runs";
 
@@ -12029,6 +12033,27 @@ impl<'a> Lower<'a> {
                 &args,
             )
         };
+        // A named program ([`super::with_null_fill_named`]): a sample of all four channels whose
+        // result is zero in every one reads the fill value instead. For the tree impostors the
+        // host's null view (a texture the title has not streamed in, or has no host copy yet)
+        // gave a chroma of zero, which their colour decode turns into pure green.
+        if sample && *dmask == 0xF && self.s.pixel && super::null_fill_on() && gathered.is_none() {
+            let fill = self.s.m.f32(super::null_fill_value().to_bits());
+            let zero = self.s.m.i32(0);
+            let xs: Vec<V> = (0..4).map(|ch| self.s.m.extract(c, r, ch)).collect();
+            let mut all = None;
+            for &x in &xs {
+                let bits = self.as_int(x);
+                let is = self.s.m.cmp(c, pred::EQ, bits, zero);
+                all = Some(match all {
+                    None => is,
+                    Some(a) => self.s.m.bin(c, Bin::And, a, is),
+                });
+            }
+            let all = all.expect("four channels");
+            let filled: Vec<V> = xs.iter().map(|&x| self.s.m.select(c, all, fill, x)).collect();
+            gathered = Some([filled[0], filled[1], filled[2], filled[3]]);
+        }
         let Operand::Vector { reg, .. } = *data else {
             return Err("an image result");
         };
@@ -12805,7 +12830,17 @@ impl<'a> Lower<'a> {
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        if e.compressed {
+        // Two 16-bit values per dword: only a linked pixel program's colours
+        // to a target its registers say takes 16-bit floats (FP16_ABGR), each
+        // channel a half of its dword's low or high 16 bits. (A container's
+        // program is patched to export whole dwords.)
+        let fp16_pairs = e.compressed
+            && matches!(
+                (&self.x.native.io, e.target),
+                (StageIo::Linked(l), Target::Color(n))
+                    if matches!(l.col_format >> (4 * n) & 0xF, 0 | crate::linked::COL_FP16)
+            );
+        if e.compressed && !fp16_pairs {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
@@ -12937,7 +12972,8 @@ impl<'a> Lower<'a> {
                 Target::Primitive => return Err("a primitive export"),
             };
             if let Some((id, col)) = found {
-                stores.push((id, col, value, None));
+                // (channel 2k in the low half of dword k, 2k + 1 in the high)
+                stores.push((id, col, value, fp16_pairs.then_some(ch % 2 == 1)));
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
