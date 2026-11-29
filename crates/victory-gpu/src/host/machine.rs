@@ -1,53 +1,7 @@
-//! The machine the stats panel names: the processor, the memory it has and
-//! what the game takes of the processor (the card is named by the host's
-//! adapter, [`super::Host::adapter_name`]).
+//! What the stats panel says of the game's process: its memory and its
+//! share of the processor.
 
-use std::sync::OnceLock;
 use std::time::Instant;
-
-/// The processor's name, as Windows gives it (`ProcessorNameString` of the
-/// first processor), spaces run together; empty when it cannot be read.
-pub(super) fn cpu_name() -> &'static str {
-    static NAME: OnceLock<String> = OnceLock::new();
-    NAME.get_or_init(|| {
-        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-        let key: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0".encode_utf16().collect();
-        let value: Vec<u16> = "ProcessorNameString\0".encode_utf16().collect();
-        let mut text = [0u16; 128];
-        let mut bytes = (text.len() * 2) as u32;
-        // SAFETY: NUL-ended names and a buffer of the size given.
-        let status = unsafe {
-            RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                key.as_ptr(),
-                value.as_ptr(),
-                RRF_RT_REG_SZ,
-                std::ptr::null_mut(),
-                text.as_mut_ptr().cast(),
-                &mut bytes,
-            )
-        };
-        if status != 0 {
-            return String::new();
-        }
-        let len = text.iter().position(|&c| c == 0).unwrap_or(text.len());
-        String::from_utf16_lossy(&text[..len]).split_whitespace().collect::<Vec<_>>().join(" ")
-    })
-}
-
-/// The machine's memory in bytes.
-pub(super) fn total_memory() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status = MEMORYSTATUSEX {
-        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: a sized structure to fill.
-    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
-        return 0;
-    }
-    status.ullTotalPhys
-}
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
@@ -108,18 +62,12 @@ fn process_cpu_100ns() -> u64 {
     time(kernel) + time(user)
 }
 
-/// `text` cut to `width` characters.
-pub(super) fn fit(text: &str, width: usize) -> String {
-    text.chars().take(width).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_machine_is_read() {
-        assert!(total_memory() > 0);
         assert!(threads() >= 1);
         let (working, private) = process_memory();
         assert!(working > 0 && private > 0);
@@ -127,6 +75,5 @@ mod tests {
         assert_eq!(cpu.percent(), 0.0);
         let p = cpu.percent();
         assert!((0.0..=100.0).contains(&p));
-        assert_eq!(fit("NVIDIA GeForce RTX 4060 Ti", 10), "NVIDIA GeF");
     }
 }
