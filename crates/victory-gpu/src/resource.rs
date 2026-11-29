@@ -2694,7 +2694,7 @@ pub(crate) fn let_go_idle() {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
+    let card_rule = match memory {
         // With the gate (`crate::pool::gate`) by the queue's own line, so
         // that the reserve in the blocks ([`blocks_full`]) holds whatever
         // `VICTORY_TEXTURE_ROOM_PERCENT` says (at 90 the two are the same).
@@ -2709,6 +2709,7 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let (idle_ms, most, unmapped_only) = idle_sweep_policy(card_rule, crate::ram::texture_idle_ms());
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2743,7 +2744,7 @@ pub(crate) fn let_go_idle() {
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
     let part = if most != u64::MAX {
         0
-    } else if whole || idle_ms < 60_000 {
+    } else if whole || (idle_ms < 60_000 && !unmapped_only) {
         usize::MAX
     } else {
         PART
@@ -2774,6 +2775,10 @@ pub(crate) fn let_go_idle() {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    && (!unmapped_only || (r.host.placed.load(Relaxed)
+                        && footprint(&r.desc).is_some_and(|f| {
+                            crate::texture::unmapped(r.data().cast_const(), f.size as usize)
+                        })))
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2816,11 +2821,23 @@ pub(crate) fn let_go_idle() {
     if went > 0 {
         crate::host::trail(|| {
             format!(
-                "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}",
+                "sweep: {went} host copies of textures the title fills let go ({} KiB), each held by its title texture alone (no list, no slot); the first: title texture {:#x}{}",
                 bytes >> 10,
-                first.unwrap_or(0)
+                first.unwrap_or(0),
+                if unmapped_only { "; unmapped under host commit pressure" } else { "" }
             )
         });
+    }
+}
+
+/// While the card is under pressure its sweep must still reach mapped idle
+/// copies. Under host pressure alone, take only copies of unmapped memory.
+#[cfg(windows)]
+fn idle_sweep_policy((idle, most): (u64, u64), host_idle: Option<u64>) -> (u64, u64, bool) {
+    if let Some(host_idle) = host_idle.filter(|_| most == u64::MAX && idle >= 60_000) {
+        (host_idle, u64::MAX, true)
+    } else {
+        (idle, most, false)
     }
 }
 
@@ -4031,6 +4048,15 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn host_pressure_does_not_narrow_the_card_sweep() {
+        assert_eq!(idle_sweep_policy((600_000, u64::MAX), None), (600_000, u64::MAX, false));
+        assert_eq!(idle_sweep_policy((600_000, u64::MAX), Some(1_000)), (1_000, u64::MAX, true));
+        assert_eq!(idle_sweep_policy((5_000, 256 << 20), Some(1_000)), (5_000, 256 << 20, false));
+        assert_eq!(idle_sweep_policy((5_000, u64::MAX), Some(1_000)), (5_000, u64::MAX, false));
+    }
 
     /// `VICTORY_E5_TARGETS`: only `r11g11b10` (any case) asks for
     /// R11G11B10_FLOAT; unset or anything else keeps 16-bit float RGBA.

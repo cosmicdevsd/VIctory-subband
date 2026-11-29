@@ -1838,6 +1838,34 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     true
 }
 
+/// Whether the whole span has no committed pages. The eviction sweep
+/// cannot assume the middle is absent just because both ends are away.
+pub(crate) fn unmapped(at: *const u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut p = at as usize;
+    if p == 0 || len == 0 {
+        return false;
+    }
+    // The runtime tracks its views of physical pages independently of the
+    // regions reported by VirtualQuery.
+    if crate::inplace::shown_bytes(p, len).is_some() {
+        return false;
+    }
+    let end = p.saturating_add(len);
+    while p < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if n == 0 || info.State == MEM_COMMIT || next <= p {
+            return false;
+        }
+        p = next;
+    }
+    true
+}
+
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of

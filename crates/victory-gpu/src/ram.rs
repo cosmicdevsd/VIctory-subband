@@ -48,13 +48,43 @@ fn low_for(setting: Option<&str>, total: Option<u64>) -> bool {
 
 /// The PC's physical memory, in bytes.
 fn total_physical_ram() -> Option<u64> {
+    memory_status().map(|m| m.ullTotalPhys)
+}
+
+fn memory_status() -> Option<windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullTotalPhys)
+    ok.then_some(m)
+}
+
+/// How long unmapped textures may stay cached when the PC is short of
+/// commit (`VICTORY_HOST_TEXTURE_SWEEP=1`, off by default). Sample at most
+/// once a second, since the sweep can run at every submission.
+pub(crate) fn texture_idle_ms() -> Option<u64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_HOST_TEXTURE_SWEEP").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    static SAMPLE: std::sync::Mutex<(u64, Option<u64>)> = std::sync::Mutex::new((0, None));
+    let now = crate::host::coarse_ms();
+    let mut sample = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
+    if now >= sample.0 {
+        let idle = memory_status().and_then(|m| {
+            if m.ullAvailPageFile < 8 << 30 {
+                Some(1_000)
+            } else if m.ullAvailPageFile < (m.ullTotalPhys / 4).min(16 << 30) {
+                Some(5_000)
+            } else {
+                None
+            }
+        });
+        *sample = (now + 1000, idle);
+    }
+    sample.1
 }
 
 /// A whole number a switch is set to.
