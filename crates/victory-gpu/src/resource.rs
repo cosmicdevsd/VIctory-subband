@@ -3718,6 +3718,20 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// The title memory a texture object takes, for the upload queue's byte
+/// allowance. Buffers and objects without a layout take no such allowance.
+#[cfg(windows)]
+pub(crate) fn texture_bytes(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    footprint(desc).map(|f| f.size)
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use, and for a slot swept

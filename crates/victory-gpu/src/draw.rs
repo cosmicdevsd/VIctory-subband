@@ -2789,12 +2789,21 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            // A rewritten slot can still be in the due list. Buffers and
+            // empty slots do not spend the texture queue's room allowance.
+            let Some(held) = heap.handle(index).and_then(crate::descriptor::view)
+                .filter(crate::descriptor::host::is_texture_view)
+            else {
+                outcome!("no texture view");
+                host.texture_slot_done(index, write, None);
+                continue;
+            };
             // (A source's bytes, for the cap of those made past the room line.)
             let mut placed_len = 0;
-            if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+            if let View::Placed(false, resource, desc) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let first = crate::resource::first_mip(&desc);
-                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                let first = crate::resource::first_mip(desc);
+                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
                 placed_len = len;
                 if source {
                     each[nth].1 = len.div_ceil(1024);
@@ -2830,13 +2839,18 @@ impl State {
             // host's own contents: nothing to bring up to date, and this
             // pass is no use of it (its host copy is made when something
             // uses it, and its slots then: `descriptor::make_waiting`).
-            if let Some(View::Shader(object, _)) = heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
-                && !crate::resource::title_fills(object as This)
-            {
-                outcome!("the host's own");
-                host.texture_slot_done(index, write, None);
-                continue;
+            if let View::Shader(object, _) = held {
+                if !crate::resource::title_fills(object as This) {
+                    outcome!("the host's own");
+                    host.texture_slot_done(index, write, None);
+                    continue;
+                }
+                if source {
+                    // Without a footprint this source cannot be charged to the cap.
+                    let size = crate::resource::texture_bytes(object as This);
+                    each[nth].1 = size.unwrap_or(0).div_ceil(1024);
+                    placed_len = size.unwrap_or(crate::bake::PAST_LINE_BYTES + 1);
+                }
             }
             // From here on a host texture is made: not without room. The
             // slot stays due.
