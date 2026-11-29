@@ -21,6 +21,7 @@ pub struct Catalog {
 #[derive(Debug, Deserialize)]
 pub struct TranslationSwitches {
     pub names: Vec<String>,
+    pub legacy_defaults: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -104,7 +105,7 @@ pub fn base_flags() -> Vec<(String, String)> {
     base().base.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-pub const GROUPS: &[&str] = &["profile", "image", "light", "performance", "diagnostics"];
+pub const GROUPS: &[&str] = &["profile", "image", "light", "performance", "memory", "diagnostics"];
 
 /// Options this launcher does not show: the preparing steps' threads and the
 /// card memory are set from the PC ([`crate::hardware`]), the detailed log is
@@ -226,14 +227,18 @@ pub fn run(saved: &Map<String, Value>, typed: &[Flag], capture_dir: &str) -> Run
     Run { console, build, ray_tracing, jobs, env }
 }
 
-/// What the shader cache is keyed on: each translation switch with its value,
-/// hashed as the PowerShell launcher does, so the two agree on when the
-/// shaders are translated again.
+/// Hash the translation switches as the PowerShell launcher does. A switch
+/// older launchers missed is included only when it differs from the value
+/// their default run used, so existing stamps at those defaults still match.
 pub fn translation_key(env: &BTreeMap<String, String>) -> String {
     use sha2::{Digest, Sha256};
     let mut text = String::new();
-    for name in &catalog().translation_switches.names {
+    let switches = &catalog().translation_switches;
+    for name in &switches.names {
         let value = env.get(name).map_or("", String::as_str);
+        if switches.legacy_defaults.get(name).is_some_and(|v| v == value) {
+            continue;
+        }
         text.push_str(&format!("{name}={value}\n"));
     }
     hex(&Sha256::digest(text.as_bytes()))
@@ -333,32 +338,31 @@ mod tests {
         let mut b = a.env.clone();
         b.insert("VICTORY_THIN".into(), "0".into());
         assert_eq!(translation_key(&a.env), translation_key(&b));
+        b.remove("VICTORY_EARLY_DEPTH_FOR");
+        assert_ne!(translation_key(&a.env), translation_key(&b));
+        b.insert("VICTORY_EARLY_DEPTH_FOR".into(), a.env["VICTORY_EARLY_DEPTH_FOR"].clone());
         b.remove("VICTORY_RT_MISS");
         assert_ne!(translation_key(&a.env), translation_key(&b));
     }
 
-    /// base.json is scripts/play.ps1's own list: a switch added there has to
-    /// be added here.
+    /// Keep the base and memory profiles in step with the script that defines
+    /// them, including overrides of switches already present in the base.
     #[test]
-    fn base_matches_play_ps1() {
+    fn base_and_memory_profiles_match_play_ps1() {
         let play = include_str!("../../../scripts/play.ps1");
-        let mut found = BTreeMap::new();
-        // Every `VICTORY_NAME = 'value'` outside comments and outside the
-        // blocks of play.ps1's profiles this launcher does not offer (-LowVram,
-        // -LowRam, -InPlace; -Fps, given by the frame rate choice: a run
-        // without them is the base).
-        let mut in_profile = false;
-        let lines = play.lines().filter(|l| {
-            let t = l.trim();
-            if ["if ($LowVram) {", "if ($LowRam) {", "if ($InPlace) {", "if ($PSBoundParameters.ContainsKey('Fps')) {"].contains(&t) {
-                in_profile = true;
-            } else if in_profile && t == "}" {
-                in_profile = false;
-                return false;
-            }
-            !in_profile
-        });
-        for line in lines.filter(|l| !l.trim_start().starts_with('#')) {
+        let mut found = BTreeMap::<_, BTreeMap<_, _>>::new();
+        let mut section = Some("");
+        for line in play.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            section = match line {
+                "if ($LowVram) {" => Some("low_vram"),
+                "if ($LowRam) {" => Some("low_ram"),
+                "if ($InPlace) {" => Some("in_place"),
+                // The frame rate choice supplies these separately.
+                "if ($PSBoundParameters.ContainsKey('Fps')) {" => None,
+                "}" => Some(""),
+                _ => section,
+            };
+            let Some(id) = section else { continue };
             let mut rest = line;
             while let Some(at) = rest.find("VICTORY_") {
                 rest = &rest[at..];
@@ -368,7 +372,7 @@ mod tests {
                 if let Some(value) = after.strip_prefix(" = '")
                     && let Some(end) = value.find('\'')
                 {
-                    found.insert(name.to_owned(), value[..end].to_owned());
+                    found.entry(id).or_default().insert(name.to_owned(), value[..end].to_owned());
                 }
             }
         }
@@ -377,6 +381,28 @@ mod tests {
         for m in [&b.fast, &b.safe, &b.ray_tracing, &b.no_ray_tracing] {
             ours.extend(m.clone());
         }
-        assert_eq!(ours, found);
+        assert_eq!(ours, found.remove("").unwrap());
+
+        let mut saved = Map::new();
+        let defaults = run(&saved, &[], "");
+        for id in ["low_vram", "low_ram", "in_place"] {
+            let opt = catalog().options.iter().find(|o| o.id == id).unwrap();
+            assert_eq!(opt.kind, Kind::Toggle, "{id}");
+            assert_eq!(opt.group, "memory", "{id}");
+            assert!(!opt.main, "{id}");
+            assert_eq!(opt.default, false, "{id}");
+            let switches = found.remove(id).unwrap();
+            assert_eq!(opt.on.env, switches, "{id}");
+            let mut expected = defaults.clone();
+            expected.env.extend(switches);
+            set(&mut saved, id, Value::Bool(true));
+            let enabled = run(&saved, &[], "");
+            assert_eq!(enabled, expected, "{id}");
+            if id != "in_place" {
+                assert_eq!(translation_key(&enabled.env), translation_key(&defaults.env), "{id}");
+            }
+            set(&mut saved, id, Value::Bool(false));
+            assert_eq!(run(&saved, &[], ""), defaults, "{id}");
+        }
     }
 }

@@ -1,6 +1,6 @@
 # What scripts/play.ps1 sets, read from the script itself so that the launcher never keeps a
 # second copy of its settings: the hashtable it starts from, then the branches of its switch
-# parameters (-Safe, -RayTracing) taken as asked. The script is parsed, never run. A change of
+# parameters taken as asked. The script is parsed, never run. A change of
 # play.ps1 this reader does not understand stops it with an error instead of a wrong answer.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -80,14 +80,18 @@ function Invoke-PlayScriptStatements {
 
 # Every switch scripts/play.ps1 sets for these parameters, before its -More.
 function Get-PlayScriptSettings {
-    param([switch]$RayTracing, [switch]$Safe)
+    param([switch]$RayTracing, [switch]$Safe, [switch]$LowVram, [switch]$LowRam, [switch]$InPlace)
     $tokens = $null
     $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Get-PlayScriptPath), [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { throw "scripts/play.ps1 does not parse: $($errors[0].Message)" }
     $settings = [ordered]@{}
-    # play.ps1's other switch parameters, never given by the launcher: their branches are not taken.
-    $switches = @{ RayTracing = [bool]$RayTracing; Safe = [bool]$Safe; LowVram = $false; LowRam = $false; InPlace = $false; MouseKeyboard = $false }
+    # MouseKeyboard sets up the player's bindings file at run time.
+    $switches = @{
+        RayTracing = [bool]$RayTracing; Safe = [bool]$Safe
+        LowVram = [bool]$LowVram; LowRam = [bool]$LowRam; InPlace = [bool]$InPlace
+        MouseKeyboard = $false
+    }
     Invoke-PlayScriptStatements -Statements $ast.EndBlock.Statements -Switches $switches -Settings $settings
     if ($settings.Count -eq 0) { throw 'scripts/play.ps1: no $settings found' }
     return $settings

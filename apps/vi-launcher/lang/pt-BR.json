@@ -122,5 +122,14 @@
   "option.frame_rate.value.30": "30",
   "option.frame_rate.value.60": "60",
   "option.frame_rate.value.120": "120",
-  "option.frame_rate.value.uncapped": "Sem limite"
+  "option.frame_rate.value.uncapped": "Sem limite",
+
+  "group.memory": "Memória",
+  "memory.recommended": "Recomendado para este PC",
+  "option.low_vram.label": "Pouca memória de vídeo (6 GB)",
+  "option.low_vram.hint": "Usa saída em 720p e reduz o uso de memória de vídeo",
+  "option.low_ram.label": "Pouca RAM (16 GB)",
+  "option.low_ram.hint": "Usa janelas de memória e caches menores para poupar RAM",
+  "option.in_place.label": "Memória do jogo na placa (experimental)",
+  "option.in_place.hint": "A placa lê a memória do jogo diretamente para poupar RAM"
 }

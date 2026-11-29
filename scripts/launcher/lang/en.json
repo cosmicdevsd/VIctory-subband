@@ -54,6 +54,7 @@
   "group.image": "Image",
   "group.light": "Light",
   "group.performance": "Performance",
+  "group.memory": "Memory",
   "group.diagnostics": "Diagnostics",
 
   "common.on": "On",
@@ -115,6 +116,13 @@
   "option.jobs.value.8": "8",
   "option.jobs.value.12": "12",
   "option.jobs.value.20": "20",
+
+  "option.low_vram.label": "Low video memory (6 GB)",
+  "option.low_vram.hint": "Outputs at 720p and reduces video memory use",
+  "option.low_ram.label": "Low RAM (16 GB)",
+  "option.low_ram.hint": "Uses smaller memory windows and caches to save RAM",
+  "option.in_place.label": "Game memory read in place (experimental)",
+  "option.in_place.hint": "Lets the graphics card read game memory directly to save RAM",
 
   "option.build.label": "Build",
   "option.build.hint": "The normal build, or the one with diagnostics",

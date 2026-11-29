@@ -2,7 +2,7 @@
   "format": 1,
   "comment": "Every option of the launcher. An effect is what a value adds to a run: 'play' are scripts/play.ps1 parameters, 'env' are switches handed to play.ps1 through -More (an empty string removes the switch), 'jobs' is the --jobs of the preparing steps. 'available': false marks an option whose code is not on this branch: it is shown disabled and never sent. 'requires' ties a toggle to another option's value: turning the toggle on sets that value, another value turns the toggle off. Ids are stable: the MCP server takes them.",
   "translation_switches": {
-    "comment": "The switches the shader cache is keyed on (crates/victory-gpu/src/shader_cache.rs). The launcher translates the shaders again when one of them changes. The self-check compares this list with that file.",
+    "comment": "The switches the shader cache is keyed on (crates/victory-gpu/src/shader_cache.rs). The self-check compares the names with that file. Switches missing from older launchers are omitted from the launcher key at their legacy defaults so already prepared shaders can be reused.",
     "names": [
       "VICTORY_WAVE_WIDE",
       "VICTORY_WAVE_DEEP_SKIPS",
@@ -10,11 +10,18 @@
       "VICTORY_WAVE_LOCAL",
       "VICTORY_GUARDED_DESCRIPTORS",
       "VICTORY_WAVE_WIDE_FOR",
+      "VICTORY_WAVE_PAIRED",
+      "VICTORY_WAVE_PAIRED_FOR",
+      "VICTORY_WAVE_PAIRED_MASKS",
+      "VICTORY_WAVE_PAIRED_EVEN",
       "VICTORY_WAVE_EARLY_OUTS",
       "VICTORY_WAVE_SELECTIVE_SKIPS",
       "VICTORY_WAVE_EARLY_OUTS_EXCHANGE",
       "VICTORY_WAVE_ATOMICS",
       "VICTORY_F16_NEAREST",
+      "VICTORY_SDWA_SEXT",
+      "VICTORY_CODE_TABLE_TRIM",
+      "VICTORY_WAVE_ENTRY_SKIPS",
       "VICTORY_HELPER_OWN",
       "VICTORY_FIRSTLANE_OWN",
       "VICTORY_FIRST_HALF",
@@ -24,8 +31,29 @@
       "VICTORY_BVH_BOUNDS",
       "VICTORY_LDS_ANALYZE",
       "VICTORY_LDS_WRITE_ONLY_OK",
-      "VICTORY_RT_MISS"
-    ]
+      "VICTORY_EARLY_DEPTH",
+      "VICTORY_EARLY_DEPTH_FOR",
+      "VICTORY_NULL_FILL_FOR",
+      "VICTORY_NULL_FILL_VALUE",
+      "VICTORY_RT_MISS",
+      "VICTORY_DIV_FIXUP_ZERO_FIRST",
+      "VICTORY_HALVES_LANE"
+    ],
+    "legacy_defaults": {
+      "VICTORY_WAVE_PAIRED": "",
+      "VICTORY_WAVE_PAIRED_FOR": "5dc3b25986622949,6f225b641c5b0708,1aa247ed3653b616,a1bf269d5b19f025",
+      "VICTORY_WAVE_PAIRED_MASKS": "",
+      "VICTORY_WAVE_PAIRED_EVEN": "",
+      "VICTORY_SDWA_SEXT": "",
+      "VICTORY_CODE_TABLE_TRIM": "",
+      "VICTORY_WAVE_ENTRY_SKIPS": "",
+      "VICTORY_EARLY_DEPTH": "",
+      "VICTORY_EARLY_DEPTH_FOR": "d16aa6328e7f5025",
+      "VICTORY_NULL_FILL_FOR": "",
+      "VICTORY_NULL_FILL_VALUE": "",
+      "VICTORY_DIV_FIXUP_ZERO_FIRST": "",
+      "VICTORY_HALVES_LANE": ""
+    }
   },
   "options": [
     {
@@ -178,6 +206,50 @@
         { "value": "12", "effect": { "jobs": 12 } },
         { "value": "20", "effect": { "jobs": 20 } }
       ]
+    },
+    {
+      "id": "low_vram",
+      "kind": "toggle",
+      "group": "memory",
+      "main": false,
+      "available": true,
+      "default": false,
+      "on": { "env": {
+        "VICTORY_DISPLAY_MODE": "1280x720",
+        "VICTORY_TEXTURE_POOL": "0",
+        "VICTORY_LATE_WAIT_LISTS": "256",
+        "VICTORY_AMBIENT_AIR": "0.3",
+        "VICTORY_CARD_BUFFERS_MB": "1024",
+        "VICTORY_CARD_WINDOWS_MB": "256",
+        "VICTORY_TEXTURE_MIP_DROP": "1",
+        "VICTORY_POOL_FULLEST": "1"
+      } },
+      "off": {}
+    },
+    {
+      "id": "low_ram",
+      "kind": "toggle",
+      "group": "memory",
+      "main": false,
+      "available": true,
+      "default": false,
+      "on": { "env": {
+        "VICTORY_WINDOW_KB": "256",
+        "VICTORY_WINDOW_TAILS": "1",
+        "VICTORY_D3D12_DRED": "0",
+        "VICTORY_LOW_RAM": "1"
+      } },
+      "off": {}
+    },
+    {
+      "id": "in_place",
+      "kind": "toggle",
+      "group": "memory",
+      "main": false,
+      "available": true,
+      "default": false,
+      "on": { "env": { "VICTORY_INPLACE_PROBE": "1", "VICTORY_INPLACE": "1" } },
+      "off": {}
     },
     {
       "id": "build",

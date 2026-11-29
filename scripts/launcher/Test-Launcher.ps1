@@ -155,6 +155,25 @@ try {
         $null = Reset-LauncherConfig
     }
 
+    Test-Case 'the memory profiles resolve to what scripts\play.ps1 sets' {
+        $profiles = [ordered]@{ low_vram = 'LowVram'; low_ram = 'LowRam'; in_place = 'InPlace' }
+        $settings = Reset-LauncherConfig
+        $defaultKey = Get-LauncherTranslationKey -Environment (Resolve-LauncherRun -Settings $settings)['Environment']
+        foreach ($id in $profiles.Keys) {
+            $settings = Set-LauncherOption -Id $id -Value 'on'
+            $run = Resolve-LauncherRun -Settings $settings
+            $parameter = @{}
+            $parameter[$profiles[$id]] = $true
+            $expected = Get-PlayScriptSettings @parameter
+            $expected['VICTORY_PANEL'] = '1'
+            Compare-LauncherMaps -Expected $expected -Actual $run['Environment'] -What $id
+            if ($id -ne 'in_place' -and (Get-LauncherTranslationKey -Environment $run['Environment']) -ne $defaultKey) {
+                "$id changes the translation key"
+            }
+            $null = Set-LauncherOption -Id $id -Value 'off'
+        }
+    }
+
     Test-Case 'every available value of every option round-trips through the saved file' {
         foreach ($o in Get-LauncherOptions) {
             if (-not $o['available']) { continue }

@@ -1003,6 +1003,8 @@ impl App {
         let label = text::get(lang, &format!("option.{}.label", opt.id));
         let hint = if !opt.available {
             text::get(lang, "common.unavailable")
+        } else if crate::hardware::memory_profile_recommended(&opt.id) {
+            text::get(lang, "memory.recommended")
         } else {
             let k = format!("option.{}.hint", opt.id);
             if text::has(lang, &k) { text::get(lang, &k) } else { String::new() }
