@@ -3829,6 +3829,7 @@ dependencies = [
  "blake3",
  "clap",
  "memchr",
+ "serde_json",
  "victory-core",
  "victory-formats",
  "victory-game",
