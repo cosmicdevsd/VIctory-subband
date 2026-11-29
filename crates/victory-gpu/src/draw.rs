@@ -2525,6 +2525,15 @@ impl State {
         // Decoration bakes' results due to be put back, ahead of this list's
         // draws (`VICTORY_BAKE_KEEP`; off by default).
         crate::bake_keep::tick(list);
+        // `VICTORY_TEXTURE_REFRESH_BUDGET=1`: uploads that make a host copy
+        // can take a whole pool block before the staging bytes reach 32 MiB.
+        // Look at the budget again before admitting the next slot.
+        static REFRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let refresh = *REFRESH.get_or_init(|| {
+            std::env::var_os("VICTORY_TEXTURE_REFRESH_BUDGET").is_some_and(|v| v == "1")
+        });
+        let copies = || crate::resource::KINDS[6].load(Ordering::Relaxed);
+        let mut made_before = if refresh { copies() } else { 0 };
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2550,11 +2559,6 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
-        // Bytes uploaded by this pass since the card was last asked
-        // whether it has room: asked again every 32 MiB (a pass may upload
-        // 192 MB and more, and one asking a pass let the queue run some
-        // 400 MB past its line while the world loaded: run 193).
-        let mut since_asked = 0u64;
         if !room {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
@@ -2584,6 +2588,14 @@ impl State {
         // The pass ahead of a decoration bake, with the card over the queue's line but not over its own
         // memory (`VICTORY_BAKE_ROOM=1`): its textures are made all the same, see where they are refused.
         let mut bake_room = baking && bake_room_on() && crate::resource::room_for_bake(memory);
+        // Also look again after 32 MiB staged into existing copies. A pass
+        // that asked just once ran some 400 MB past its line (run 193).
+        let mut since_asked = 0u64;
+        let check_room = |room: &mut bool, bake_room: &mut bool| {
+            let video = crate::host::host().and_then(|h| h.video_memory());
+            *room = *room && crate::resource::room(video);
+            *bake_room = *bake_room && crate::resource::room_for_bake(video);
+        };
         let mut past_the_line = 0u64;
         // The textures a bake draw samples (`VICTORY_BAKE_ADMIT=1`,
         // `crate::bake`): due now whatever the queue knew of them, served
@@ -2704,6 +2716,14 @@ impl State {
                 served = false;
                 left = (all - at, if out_of_bytes { "bytes" } else { "time" });
                 break;
+            }
+            if refresh && (room || bake_room) {
+                let made = copies();
+                if made != made_before {
+                    made_before = made;
+                    since_asked = 0;
+                    check_room(&mut room, &mut bake_room);
+                }
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -3100,9 +3120,10 @@ impl State {
             since_asked += bytes;
             if (room || bake_room) && since_asked >= 32 << 20 {
                 since_asked = 0;
-                let video = crate::host::host().and_then(|h| h.video_memory());
-                room = room && crate::resource::room(video);
-                bake_room = bake_room && crate::resource::room_for_bake(video);
+                if refresh {
+                    made_before = copies();
+                }
+                check_room(&mut room, &mut bake_room);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
