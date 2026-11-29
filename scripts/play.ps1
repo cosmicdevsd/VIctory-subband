@@ -104,7 +104,8 @@ if ($PSBoundParameters.ContainsKey('Fps')) {
     $settings.VICTORY_FRAME_TIMING = '1'
     $settings.VICTORY_FRAME_INTERVAL_US = if ($Fps -eq 0) { '0' } else { [string][int][Math]::Round(1000000.0 / $Fps) }
 }
-foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# A setting given empty in -More is left out (the run does without it), not set to an empty string.
+foreach ($k in $More.Keys) { if ("$($More[$k])" -eq '') { $settings.Remove($k) } else { $settings[$k] = $More[$k] } }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 # (Paths are taken as they are written: a folder named "Title [dump]" is not a wildcard.)
