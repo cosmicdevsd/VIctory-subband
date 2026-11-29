@@ -28,8 +28,8 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
+const COLUMNS: u32 = 42;
+const LINES: u32 = 11;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -268,6 +268,19 @@ impl Counters {
     }
 }
 
+/// What the run is, first, so a picture of the panel says what it measured:
+/// the console profile, ray tracing as asked (`VICTORY_BVH_BUILDER=1`, what
+/// `play.ps1 -RayTracing` sets) and DLSS and frame generation as they are.
+fn profile() -> String {
+    let console = match crate::console::current() {
+        crate::console::Console::SeriesX => "SERIES X",
+        crate::console::Console::SeriesS => "SERIES S",
+    };
+    static RT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let rt = *RT.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"));
+    format!("{console}  RT {}  {}", if rt { "ON" } else { "OFF" }, crate::streamline::panel_words())
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, cpu: f64, host: &Host) -> Vec<(String, Tint)> {
@@ -279,6 +292,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, cpu: f64, host: &Ho
     let fps = 1e3 / ms.max(0.001);
     let white = |text: String| (text, Tint::White);
     vec![
+        white(profile()),
         (format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"), Tint::of_fps(fps)),
         (format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]), Tint::of_draws(c[10])),
         white(format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3)),

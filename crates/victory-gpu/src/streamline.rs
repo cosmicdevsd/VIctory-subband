@@ -1496,6 +1496,36 @@ pub(crate) fn shown_since() -> Option<u64> {
     framegen_presenting().then(|| FG_SHOWN_CAPTION.swap(0, Relaxed))
 }
 
+/// For the stats panel: DLSS and frame generation as they are, not only as
+/// asked: "DLSS QUALITY" once DLSS has upscaled, "DLSS IDLE" while it is
+/// asked and has not (the title's FidelityFX path is not taken, or the
+/// library did not load), "FG ON" or "FG WAIT" when frame generation is asked.
+pub(crate) fn panel_words() -> String {
+    let Some(plan) = PLAN.get() else {
+        return "DLSS OFF".to_owned();
+    };
+    let dlss = if !plan.asked.dlss.on() {
+        "DLSS OFF".to_owned()
+    } else if !plan.available.dlss || EVALUATED_ALL.load(Relaxed) == 0 {
+        "DLSS IDLE".to_owned()
+    } else {
+        let mode = match plan.asked.dlss.mode() {
+            None => "AUTO",
+            Some(Mode::Dlaa) => "DLAA",
+            Some(Mode::Quality) => "QUALITY",
+            Some(Mode::Balanced) => "BALANCED",
+            Some(Mode::Performance) => "PERF",
+            Some(Mode::UltraPerformance) => "ULTRA PERF",
+        };
+        format!("DLSS {mode}")
+    };
+    match (plan.asked.framegen, FG_ON_NOW.load(Relaxed)) {
+        (false, _) => dlss,
+        (true, true) => format!("{dlss}  FG ON"),
+        (true, false) => format!("{dlss}  FG WAIT"),
+    }
+}
+
 /// The viewport of the upscaling; frame generation's is 0.
 const VIEWPORT_DLSS: u32 = 1;
 
