@@ -478,9 +478,8 @@ impl Drop for Staging {
     }
 }
 
-/// For the memory line: staging buffers alive, their bytes, and how many
+/// For the memory lines: staging buffers alive, their bytes, and how many
 /// of them their texture still has (the others wait for a list's reset).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     let kept = STAGING
@@ -634,6 +633,8 @@ pub(crate) fn forget(resource: usize) {
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
     }
+    drop(through);
+    crate::bake_keep::forget(resource);
 }
 
 /// Whether `resource`'s host copy takes its contents from title memory:
@@ -831,9 +832,14 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        // (A decoration bake's result whose copy was in a list submitted
+        // before this one loses the bake here: `crate::bake_keep` puts it
+        // back, `VICTORY_BAKE_KEEP`.)
+        let (title, by) = (resource as usize, std::ptr::from_ref(list) as usize);
         list.defer_host(move || {
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
+            crate::bake_keep::upload_runs(title, by);
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -1220,6 +1226,11 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        // Which of its pages the title still holds (`VICTORY_TEX_TRUTH`,
+        // `VICTORY_CLAMP_RESIDENT`; both off).
+        if crate::truth::wanted() {
+            crate::truth::refreshed(self.memory as u64, self.read as u64, &self.layout);
+        }
         let read = self.refresh_now();
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -1477,6 +1488,7 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::truth::detiled(self.memory as u64, tiled);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.

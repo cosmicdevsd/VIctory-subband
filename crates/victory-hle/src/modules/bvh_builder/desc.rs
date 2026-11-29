@@ -306,7 +306,7 @@ pub enum Record {
     /// 16 and a surface-area ratio for isolating, which the batched build
     /// keeps in the build's record (0x18000cc00; 0.2 and 0.75 without the
     /// record, plausibly the builder's own values for the GDK's "internal
-    /// default" -1 and 0 [inf]). The prebuild skips this kind.
+    /// default" -1 and 0 `[inf]`). The prebuild skips this kind.
     Split { extra: u32, split16: f32, isolate: f32 },
     /// Any other kind: the builder stops reading the list here.
     Other { kind: u32, words: [u32; 3] },
@@ -556,7 +556,7 @@ pub fn describe_extensions(stream: &Stream, records: Option<&[Record]>, inputs: 
 /// `SourceAccelerationStructureData` when `p` is null. The rehydrate first
 /// copies a header of this size from the description's source to its
 /// destination on the card, so (if `p[i]` holds what the source does
-/// [inf]) its +0x30 and +0x3c are the words a ray program reads at +48
+/// `[inf]`) its +0x30 and +0x3c are the words a ray program reads at +48
 /// (the root node) and +60 of the structure.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Dehydrated {
@@ -565,7 +565,7 @@ pub struct Dehydrated {
     /// "level n" of [`Record::Sizes`]).
     pub first: u32,
     /// +0xc: what the leaf stage is dispatched over, 2048 a group (its
-    /// leaves [inf]).
+    /// leaves `[inf]`).
     pub leaves: u32,
     /// +0x10..+0x27: the structure's box, its lower corner then its upper
     /// (what the centring of [`Placement`] reads).

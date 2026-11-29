@@ -302,6 +302,14 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// [`IDLE_MOST`]'s count, or fewer with `VICTORY_IDLE_LISTS_MAX` or
+/// `VICTORY_LOW_RAM` (`crate::ram`): each idle list keeps its allocators'
+/// command memory (a host list cost 0.68 MB of private memory in run 69).
+#[cfg(windows)]
+fn idle_most() -> usize {
+    crate::ram::idle_lists(IDLE_MOST.0)
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -323,9 +331,46 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _)) => {
+            // Put away closed as it ran (`crate::host::lazy_reset`): reset
+            // here, where it is to record.
+            if list.rested() {
+                list.reset();
+            }
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// A host list closed and empty, for a title's list whose host side a
+/// submission took: the title's next call on it is a reset. One put away
+/// closed as it ran (`crate::host::lazy_reset`) is given as it is, and the
+/// title's reset is its only one; it runs nothing if submitted before that
+/// (`crate::host::HostList::unrest`).
+#[cfg(windows)]
+fn closed_list() -> Option<crate::host::HostList> {
+    if crate::host::lazy_reset() {
+        let rested = {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            match idle.0.last() {
+                Some(Idle(list, _)) if list.rested() => {
+                    let taken = idle.0.pop();
+                    if let Some(Idle(_, bytes)) = &taken {
+                        idle.1 -= bytes;
+                    }
+                    taken
+                }
+                _ => None,
+            }
+        };
+        if let Some(Idle(list, _)) = rested {
+            return Some(list);
+        }
+    }
+    let fresh = fresh_list()?;
+    fresh.close();
+    Some(fresh)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -341,15 +386,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay. (With `crate::host::lazy_reset` the
+        // D3D12 reset is left to whoever records into it next.)
+        if crate::host::lazy_reset() {
+            host.rest();
+        } else {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() &&idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -465,12 +515,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // The title's next call on its list is a reset, which wants it
+        // closed.
+        let Some(fresh) = closed_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -537,12 +586,11 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // The title's next call on its list is a reset, which wants it
+        // closed.
+        let Some(fresh) = closed_list() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -1114,6 +1162,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // Into a kept decoration bake's result (`VICTORY_BAKE_KEEP`).
+            crate::bake_keep::copied_whole(list, dst, to);
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1422,6 +1472,27 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // A decoration bake's result: what the copy wrote is kept beside it
+        // (`VICTORY_BAKE_KEEP`; off by default).
+        if crate::bake_keep::on() && dst.kind != FOOTPRINT {
+            let from_desc = (src.kind != FOOTPRINT)
+                .then(|| crate::resource::host_resource(src.resource))
+                .flatten()
+                // SAFETY: a live resource.
+                .map(|t| unsafe { t.GetDesc() });
+            // SAFETY: the title's box or the cut one, live until here.
+            let given = host_box.map(|b| unsafe { b.read_unaligned() }).map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back]);
+            crate::bake_keep::copied(
+                list,
+                dst.resource,
+                to,
+                dst.footprint.offset as u32,
+                [x, y, z],
+                from_desc.as_ref(),
+                src.footprint.offset as u32,
+                given,
+            );
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -2111,6 +2182,27 @@ extern "system" fn draw(_: This) {
     count_draw();
 }
 
+/// Whether a single-pass dispatch (type 105) carries flags the host cannot
+/// honour and `VICTORY_INDIRECT_FLAGS_STRICT=1` says to refuse it rather
+/// than run its counts as groups. Any flags at all are logged once.
+#[cfg(windows)]
+fn single_pass_flags_refused(kind: u32, flags: u32) -> bool {
+    if kind != 105 || flags == 0 {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&flags) {
+        seen.push(flags);
+        tracing::info!(
+            flags = format_args!("{flags:#x}"),
+            unmet = format_args!("{:#x}", crate::signature::dispatch_flags_unmet(flags)),
+            "indirect single-pass dispatch with flags"
+        );
+    }
+    crate::signature::flags_strict() && crate::signature::dispatch_flags_unmet(flags) != 0
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2137,8 +2229,9 @@ extern "system" fn execute_indirect(
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
     let mut ran = false;
     #[cfg(windows)]
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let ([[kind, flags, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
+        && !single_pass_flags_refused(*kind, *flags)
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
@@ -2168,6 +2261,7 @@ extern "system" fn execute_indirect(
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
+            not_run = %crate::signature::not_run(args),
             "indirect execution dropped (first time for this signature)"
         );
     }
@@ -2476,9 +2570,27 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: the title's groups, for this call.
     #[cfg(windows)]
     let writes = unsafe { group_writes(groups, count) };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if count > 0 {
+        // SAFETY: as above.
+        unsafe { group_barriers(groups, count, crate::copystat::group_barrier) };
+    }
+    #[cfg(windows)]
+    barrier_groups_read(this, count, writes);
+    #[cfg(not(windows))]
+    let _ = (this, count, groups);
+}
+
+/// [`barrier_groups`] once the groups are read: what thin lists
+/// (`list::thin`) record, since the title's groups are gone when they are
+/// replayed. They used to replay no groups at all, which reads as
+/// [`GroupWrites::Ended`]: every group waited for every earlier shader write
+/// whatever `VICTORY_GROUP_WAITS` said.
+#[cfg(windows)]
+pub(crate) fn barrier_groups_read(this: This, count: u32, writes: GroupWrites) {
     // Diagnostics: counted by what they say, and left out under
     // `VICTORY_BARRIER_TEST=groups`.
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(feature = "diagnostics")]
     if count > 0 {
         use crate::copystat::C;
         crate::copystat::add(C::WaitsForGroups, 1);
@@ -2490,13 +2602,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             },
             1,
         );
-        // SAFETY: as above.
-        unsafe { group_barriers(groups, count, crate::copystat::group_barrier) };
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
     }
-    #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
     {
@@ -2510,8 +2619,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
-    #[cfg(not(windows))]
-    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

@@ -495,7 +495,10 @@ pub(crate) fn collapse(p: &Program, w: &Walk) -> Result<(Program, Query), &'stat
     if blocks.iter().any(|b| b.exit.successors().contains(&usize::MAX)) {
         return Err("an edge into the region's body");
     }
-    let program = Program { wave64: p.wave64, vgprs, blocks, inputs };
+    // The same program with the walk replaced: a geometry program keeps the
+    // fixed-function ring the lowering raises (`Program::geometry`). The
+    // walks taken out are compute, which have none.
+    let program = Program { wave64: p.wave64, vgprs, blocks, inputs, geometry: p.geometry.clone() };
     Ok((program, query))
 }
 

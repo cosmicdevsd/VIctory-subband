@@ -25,10 +25,15 @@ use crate::native::{HwStage, NativeProgram, StageIo};
 const FIRST: u32 = 16;
 
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
-/// of a spilled user-data table rewritten ([`user_data`]).
+/// of a spilled user-data table rewritten ([`user_data`]), and those of a
+/// linked vertex program's inlined vertex fetch ([`crate::linked::fetch`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
     user_data(&mut p, native);
+    if let StageIo::Gs(io) = &native.io {
+        crate::geometry::raise(&mut p, io)?;
+    }
+    crate::linked::fetch(&mut p, native)?;
     Ok(p)
 }
 

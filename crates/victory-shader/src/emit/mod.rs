@@ -90,6 +90,8 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+mod lds;
+mod linked;
 mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -128,7 +130,7 @@ pub use rayquery::{
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_STRUCTURE, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_STRUCTURE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, SLOT_STRUCTURE, SLOT_VIEW_ADDRESSES_OFFSET, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_STRUCTURE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -245,21 +247,56 @@ pub fn rt_miss() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `VICTORY_SHADER_OPT`:
-/// - unset: every pass but the last one below (63).
+/// - unset: the default base passes (63).
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
 ///   says about its condition, 16 one read for one place within a block,
 ///   32 a first-lane read of two host waves without the round that asks
-///   which half has a lane (where every lane has one).
+///   which half has a lane (where every lane has one),
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked),
+///   128 extended algebraic/bitwise/shift/compare/select folds and canonical
+///   comparison reuse/facts (not on unless asked),
+///   256 alias-aware private-global forwarding, shared-memory load reuse, and
+///   overwritten-store elimination (not on unless asked),
+///   512 pure loop-invariant code motion for guaranteed loop blocks and
+///   in-bounds constant-table loads (not on unless asked),
+///   1024 adjacent and read-after-read redundant barrier elimination (not on
+///   unless asked),
+///   2048 speculative loop-invariant hoisting of non-trapping ALU and pure
+///   math out of conditional loop blocks (not on unless asked: `4095` is
+///   every pass).
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return passes & bitcode::opt::ALL;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `shader_opt()` overridden to `passes` on the current thread
+/// (tests only; restores the previous override on unwind).
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -459,6 +496,14 @@ thread_local! {
     static PAIRED_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a program every other form refuses on a lane mask exchanged where not every lane
+/// runs (`lower::MASK_EXCHANGED`) tries the paired form ([`emit_paired`]) last:
+/// `VICTORY_WAVE_PAIRED_MASKS=1`. Off by default.
+fn paired_masks_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIRED_MASKS").is_some_and(|v| v == "1"))
+}
+
 /// Runs `f` (a translation) with the paired form ([`emit_paired`]) tried for this program before
 /// any other form, exact ones included: for the programs named in `VICTORY_WAVE_PAIRED_FOR`
 /// ([`paired_named`]). (`VICTORY_WAVE_PAIRED=1` tries it for every program, but only after the
@@ -494,10 +539,106 @@ pub fn paired_names_any() -> bool {
     std::env::var_os("VICTORY_WAVE_PAIRED_FOR").is_some_and(|v| !v.is_empty())
 }
 
-/// Whether the paired form is tried for the program being translated: `VICTORY_WAVE_PAIRED=1`
-/// (every program), or [`with_paired_first`]. Off by default: each host lane does the work of
-/// two console lanes, and the form is new.
-fn paired_on() -> bool {
+thread_local! {
+    /// See [`with_early_depth_named`].
+    static EARLY_DEPTH_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the program taken as one named in
+/// `VICTORY_EARLY_DEPTH_FOR` ([`early_depth_named`]) when `on`: a pixel program the console
+/// tests depth for before it runs then declares that test on the host too, unless
+/// `VICTORY_EARLY_DEPTH=0` (see `lower::EarlyDepth`).
+pub fn with_early_depth_named<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = EARLY_DEPTH_NAMED.replace(on);
+    let r = f();
+    EARLY_DEPTH_NAMED.set(was);
+    r
+}
+
+/// Whether the program whose container's hash (blake3, in hex, as the log names shaders) is
+/// `hash` is one of those named in `VICTORY_EARLY_DEPTH_FOR`: hashes or their beginnings,
+/// separated by commas, as `VICTORY_WAVE_PAIRED_FOR` names them. Unset: none.
+pub fn early_depth_named(hash: &str) -> bool {
+    static FOR: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let named = FOR.get_or_init(|| {
+        std::env::var("VICTORY_EARLY_DEPTH_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    hash_named(named, hash)
+}
+
+/// Whether `hash` is one of `named` (lower case): a name is the hash or its beginning, and a
+/// hash of at least 16 digits (what a replay knows) is the beginning of a longer name.
+fn hash_named(named: &[String], hash: &str) -> bool {
+    let hash = hash.to_lowercase();
+    named.iter().any(|h| hash.starts_with(h.as_str()) || hash.len() >= 16 && h.starts_with(hash.as_str()))
+}
+
+/// Whether some program is named in `VICTORY_EARLY_DEPTH_FOR` ([`early_depth_named`]): a
+/// caller hashes containers only then.
+pub fn early_depth_names_any() -> bool {
+    std::env::var_os("VICTORY_EARLY_DEPTH_FOR").is_some_and(|v| !v.is_empty())
+}
+
+thread_local! {
+    /// See [`with_null_fill_named`].
+    static NULL_FILL_NAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the program taken as one named in
+/// `VICTORY_NULL_FILL_FOR` ([`null_fill_named`]) when `on`: its four-channel
+/// pixel-program samples that read nothing but zeros read
+/// [`null_fill_value`] instead (see `lower::null_fill`).
+pub fn with_null_fill_named<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = NULL_FILL_NAMED.replace(on);
+    let r = f();
+    NULL_FILL_NAMED.set(was);
+    r
+}
+
+/// Whether the program whose container's hash is `hash` is one of those named in
+/// `VICTORY_NULL_FILL_FOR`: hashes or their beginnings, separated by commas, as
+/// `VICTORY_EARLY_DEPTH_FOR` names them. Unset (the default): none.
+pub fn null_fill_named(hash: &str) -> bool {
+    static FOR: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let named = FOR.get_or_init(|| {
+        std::env::var("VICTORY_NULL_FILL_FOR")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    hash_named(named, hash)
+}
+
+/// Whether some program is named in `VICTORY_NULL_FILL_FOR` ([`null_fill_named`]): a caller
+/// hashes containers only then.
+pub fn null_fill_names_any() -> bool {
+    std::env::var_os("VICTORY_NULL_FILL_FOR").is_some_and(|v| !v.is_empty())
+}
+
+/// What a named program's all-zero samples read instead (`VICTORY_NULL_FILL_VALUE`, in every
+/// channel; default 0.5, the middle of a chroma channel stored as a colour).
+pub(crate) fn null_fill_value() -> f32 {
+    static VALUE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        std::env::var("VICTORY_NULL_FILL_VALUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0.5)
+    })
+}
+
+/// Whether the program being lowered is one named in `VICTORY_NULL_FILL_FOR`.
+pub(crate) fn null_fill_on() -> bool {
+    NULL_FILL_NAMED.get()
+}
+
+/// Whether the paired form was explicitly requested for this program by `VICTORY_WAVE_PAIRED=1`
+/// or [`with_paired_first`].
+fn paired_requested() -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     PAIRED_FIRST.get() || *ALL.get_or_init(|| std::env::var_os("VICTORY_WAVE_PAIRED").is_some_and(|v| v == "1"))
 }
@@ -526,17 +667,21 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
+    // The version word identifies the stage even when the bitcode is stripped.
+    let geometry = crate::dxbc::u32_at(dxil.data, 0).is_ok_and(|version| version >> 16 == 2);
     let native = crate::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
+        .filter(|p| {
+            if geometry {
+                p.stage == HwStage::Gs
+            } else {
+                matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs)
+            }
         })
+        .min_by_key(|p| p.stage == HwStage::Gs)
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a supported native shader stage",
         })?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -631,18 +776,22 @@ fn emit_forms(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let try_paired = |name| {
+            let again = emit_paired(c, native, p, st);
+            lower::take_needs();
+            lower::take_meets();
+            report(name, &again);
+            match again {
+                Ok((shader, Some(32))) => Some(shader),
+                _ => None,
+            }
+        };
         // A program named in `VICTORY_WAVE_PAIRED_FOR` ([`with_paired_first`]) tries the paired
         // form before any other: the forms the chain counts as exact may still be the wrong
         // ones for it (the water's tile list, `CS_TransmissionVolumetrics_GenerateTiles`, ends
         // in one whose exchanges where not every lane runs a run cannot see).
-        if PAIRED_FIRST.get() {
-            let again = emit_paired(c, native, p, st);
-            lower::take_needs();
-            lower::take_meets();
-            report("paired, named", &again);
-            if done(&again) {
-                return again.map(|(shader, _)| shader);
-            }
+        if PAIRED_FIRST.get() && let Some(shader) = try_paired("paired, named") {
+            return Ok(shader);
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
@@ -903,14 +1052,8 @@ fn emit_forms(
                 // (`VICTORY_WAVE_PAIRED=1`; a program named in `VICTORY_WAVE_PAIRED_FOR` tried it first):
                 // here, past every exact form the program had before, so a program it takes
                 // is one that would have ended wave-wide, approximate or refused.
-                if paired_on() && !PAIRED_FIRST.get() {
-                    let again = emit_paired(c, native, p, st);
-                    lower::take_needs();
-                    lower::take_meets();
-                    report("paired", &again);
-                    if done(&again) {
-                        return again.map(|(shader, _)| shader);
-                    }
+                if paired_requested() && !PAIRED_FIRST.get() && let Some(shader) = try_paired("paired") {
+                    return Ok(shader);
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
@@ -982,6 +1125,20 @@ fn emit_forms(
                 }
             }
         }
+        // A ballot or mask-derived SCC in a divergent block cannot use a group barrier.
+        // The paired form collects the whole console mask within one host wave.
+        if matches!(&original, Err(ShaderError::Unsupported { what: lower::LANE_MASK_EXCHANGE, .. }))
+            && !PAIRED_FIRST.get()
+            && std::env::var_os("VICTORY_WAVE_PAIRED").is_none_or(|v| v != "1")
+        {
+            let again = emit_paired(c, native, p, st);
+            lower::take_needs();
+            lower::take_meets();
+            report("paired for a divergent lane-mask exchange", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         // Last of all, for a program that would still ask for 64-lane waves, which this host
         // refuses outright: the wave-wide form after all (unless `VICTORY_WAVE_WIDE=0`). Every
         // group barrier it adds now stands behind decisions the two host waves take as one
@@ -992,6 +1149,34 @@ fn emit_forms(
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
             let again = wide_form(deep.as_ref().map(|f| &f.0));
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        // A divergent first-lane read cannot rely on both host waves reaching a group barrier.
+        // The paired form keeps both halves in one host wave, so it can read the console's
+        // first active lane. Try it here for programs still failing after the existing forms.
+        if matches!(&original, Err(ShaderError::Unsupported { what: lower::FIRST_LANE_DIVERGENT, .. }))
+            && !paired_requested()
+            && let Some(shader) = try_paired("paired for a divergent first-lane read")
+        {
+            return Ok(shader);
+        }
+        // A lane mask the two host waves would exchange in a block not every lane runs (the
+        // FSR4 network passes' wait on a flag in memory, `s_and_b64 exec` then `s_cbranch_scc0`
+        // inside a per-lane loop) stops every form above. In the paired form one host wave runs
+        // the whole console wave, so the mask is its own wave's ballot and nothing is exchanged:
+        // exact. Tried here, past every other form, only with `VICTORY_WAVE_PAIRED_MASKS=1`
+        // (off by default: the form doubles each lane's vector work and is new to these programs).
+        if paired_masks_on()
+            && !paired_requested()
+            && !PAIRED_FIRST.get()
+            && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_EXCHANGED)
+        {
+            let again = emit_paired(c, native, p, st);
+            lower::take_needs();
+            lower::take_meets();
+            report("paired, for a lane mask exchanged where not every lane runs", &again);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1187,8 +1372,50 @@ fn emit_program(
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
+    // A linked program has no container: its signatures follow from its
+    // code and the pipeline's state.
+    let (mut inputs, mut outputs) = match &native.io {
+        crate::native::StageIo::Linked(l) => linked::signatures(native.stage, l, p)?,
+        _ => (sig(FourCC::ISG1)?, sig(FourCC::OSG1)?),
+    };
+    if let crate::native::StageIo::Gs(gs) = &native.io {
+        use crate::dxbc::u32_at;
+        if p.geometry.is_none() {
+            return Err(ShaderError::Malformed("geometry ring I/O was not raised"));
+        }
+        let data = c.part(FourCC::PSV0).ok_or(ShaderError::Malformed("no geometry PSV0"))?.data;
+        let size = u32_at(data, 0)? as usize;
+        let info = data.get(4..).and_then(|d| d.get(..size))
+            .ok_or(ShaderError::Malformed("truncated geometry PSV0"))?;
+        if info.len() < 28
+            || u32_at(info, 0)? != 3
+            || u32_at(info, 4)? != 5
+            || u32_at(info, 8)? != 1
+            || info[24] != 2
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "native geometry primitive or stream settings" });
+        }
+        if u32::from(u16::from_le_bytes([info[26], info[27]])) != gs.max_vertices {
+            return Err(ShaderError::Malformed("geometry vertex limits disagree"));
+        }
+        let components: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
+        if components * gs.max_vertices > 1024
+            || inputs.iter().chain(&outputs).any(|e| {
+                !matches!(e.kind, 0 | 3) || e.half || e.row.is_none_or(|r| r >= 32)
+                || e.col + e.cols > 4
+            })
+            || gs.outputs.iter().any(|o| o.fp16 || o.pack2 || o.usage != crate::native::Usage::Generic)
+        {
+            return Err(ShaderError::Unsupported { offset: 0, what: "a native geometry signature" });
+        }
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0, 9) => 2,
+                _ => 1,
+            };
+        }
+    }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
@@ -1565,11 +1792,21 @@ mod tests {
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(all, 4095, "every pass including opt-in passes and WIDE");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("128")), super::bitcode::opt::EXT_FOLD);
+        assert_eq!(parse_shader_opt(Some("256")), super::bitcode::opt::MEM_FWD);
+        assert_eq!(parse_shader_opt(Some("512")), super::bitcode::opt::LICM);
+        assert_eq!(parse_shader_opt(Some("1024")), super::bitcode::opt::BARRIERS);
+        assert_eq!(parse_shader_opt(Some("2048")), super::bitcode::opt::SPEC_LICM);
+        assert_eq!(
+            parse_shader_opt(Some("4031")),
+            all & !super::bitcode::opt::WIDE
+        );
+        assert_eq!(parse_shader_opt(Some("4095")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }
@@ -3439,5 +3676,160 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod early_depth_tests {
+    use super::container::SigElement;
+    use super::*;
+    use crate::native::StageIo;
+    use lower::EarlyDepth;
+
+    fn element(name: &str, kind: u8, cols: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            // A render target has a register; depth and stencil do not.
+            row: (kind == 16).then_some(0),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        }
+    }
+
+    fn ps(db: u32) -> StageIo {
+        StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: db, patches: vec![] }
+    }
+
+    /// The DXIL of a pixel program of `words` with the one output `out` and
+    /// the console's `DB_SHADER_CONTROL` `db`, early depth in `mode` and the
+    /// program `named` in `VICTORY_EARLY_DEPTH_FOR` or not.
+    fn emitted(words: &[u32], out: SigElement, db: u32, mode: EarlyDepth, named: bool) -> Vec<u8> {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 1,
+            layout: vec![],
+            used: vec![],
+            io: ps(db),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let osg1 = container::signature(&[out], false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::TEST_EARLY_DEPTH.set(Some(mode));
+        let dxil = with_early_depth_named(named, || emit(&c, &native, &p, &st, &io, &res)).unwrap().dxil;
+        lower::TEST_EARLY_DEPTH.set(None);
+        dxil
+    }
+
+    // v_mov_b32 v0, 1.0; exp mrt0 v0, v0, v0, v0 done vm; s_endpgm
+    const COLOR: [u32; 4] = [0x7E00_02F2, 0xF800_180F, 0x0000_0000, 0xBF81_0000];
+
+    /// `VICTORY_NULL_FILL_FOR` names no program unless set, and the fill is scoped to the
+    /// translation it wraps.
+    #[test]
+    fn null_fill_is_off_unless_named_and_scoped() {
+        assert!(!null_fill_names_any());
+        assert!(!null_fill_named("659fe9cae59dbd88"));
+        assert!(!null_fill_on());
+        with_null_fill_named(true, || {
+            assert!(null_fill_on());
+            with_null_fill_named(false, || assert!(!null_fill_on()));
+            assert!(null_fill_on());
+        });
+        assert!(!null_fill_on());
+        assert_eq!(null_fill_value(), 0.5);
+    }
+
+    /// By default (`VICTORY_EARLY_DEPTH` and `VICTORY_EARLY_DEPTH_FOR` unset)
+    /// no program declares early depth, not even one with the console's bit:
+    /// the module is the one of the same program without the bit, and the one
+    /// `VICTORY_EARLY_DEPTH=0` gives. (Given to every program with the bit, the
+    /// opening's cutscene came out wrong in the game, 27 Nov.)
+    #[test]
+    fn by_default_no_program_declares_early_depth() {
+        let target = || element("SV_Target", 16, 4);
+        let without_bit = emitted(&COLOR, target(), 0x0450, EarlyDepth::Named, false);
+        let default = emitted(&COLOR, target(), 0x1450, EarlyDepth::Named, false);
+        let off = emitted(&COLOR, target(), 0x1450, EarlyDepth::Off, false);
+        assert_eq!(default, without_bit, "the default declared early depth");
+        assert_eq!(default, off);
+        // A program that writes no view is not picked by the rule either.
+        assert_eq!(emitted(&COLOR, target(), 0x1450, EarlyDepth::Rule, false), without_bit);
+    }
+
+    /// A pixel program the console tests depth for before it runs
+    /// (`DB_SHADER_CONTROL` 0x1450, as the title's glass prepass has it)
+    /// declares ForceEarlyDepthStencil when it is named in
+    /// `VICTORY_EARLY_DEPTH_FOR`, or with `VICTORY_EARLY_DEPTH=1`: the module
+    /// differs from the same program without the bit, `=0` declares nothing
+    /// even for a named one, and the validator, where there is one, accepts it.
+    /// With a depth output nothing is declared (the host cannot test before a
+    /// shader that writes the depth).
+    #[test]
+    fn a_pixel_program_tested_before_it_runs_declares_early_depth() {
+        // v_mov_b32 v0, 1.0; exp mrt0 v0, v0, v0, v0 done vm; s_endpgm
+        let color = [0x7E00_02F2u32, 0xF800_180F, 0x0000_0000, 0xBF81_0000];
+        // v_mov_b32 v0, 1.0; exp mrtz v0, off, off, off done vm; s_endpgm
+        let depth = [0x7E00_02F2u32, 0xF800_1881, 0x0000_0000, 0xBF81_0000];
+        let target = || element("SV_Target", 16, 4);
+        let late = emitted(&color, target(), 0x0450, EarlyDepth::Wide, true);
+        let early = emitted(&color, target(), 0x1450, EarlyDepth::Named, true);
+        let off = emitted(&color, target(), 0x1450, EarlyDepth::Off, true);
+        assert_ne!(late, early, "the early-depth flag changed nothing");
+        assert_eq!(late, off, "VICTORY_EARLY_DEPTH=0 still declared early depth");
+        assert_eq!(emitted(&color, target(), 0x1450, EarlyDepth::Wide, false), early);
+        assert_eq!(emitted(&color, target(), 0x1450, EarlyDepth::Rule, true), early);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut early.clone()).unwrap();
+        }
+        let late = emitted(&depth, element("SV_Depth", 17, 1), 0x0451, EarlyDepth::Wide, true);
+        let early = emitted(&depth, element("SV_Depth", 17, 1), 0x1451, EarlyDepth::Wide, true);
+        assert_eq!(late, early, "early depth declared for a depth export");
+    }
+
+    /// The rule alone: the bit, and no export of depth, stencil or coverage.
+    #[test]
+    fn early_depth_needs_the_bit_and_no_depth_stencil_or_coverage_export() {
+        assert!(lower::early_depth(&ps(0x1450), &[]));
+        assert!(lower::early_depth(&ps(0x1010), &[]));
+        assert!(!lower::early_depth(&ps(0x0450), &[]));
+        assert!(!lower::early_depth(&ps(0x1012), &[]));
+        assert!(!lower::early_depth(&ps(0x1150), &[]));
+        assert!(!lower::early_depth(&ps(0x1050), &[element("SV_StencilRef", 20, 1)]));
+        assert!(!lower::early_depth(&ps(0x1050), &[element("SV_Coverage", 14, 1)]));
+        assert!(!lower::early_depth(&StageIo::None, &[]));
+    }
+
+    /// `VICTORY_EARLY_DEPTH=rule` picks pixel programs that write views, and
+    /// nothing else.
+    #[test]
+    fn the_rule_picks_pixel_programs_that_write_views() {
+        assert!(lower::early_depth_rule(&ps(0x1450), true));
+        assert!(!lower::early_depth_rule(&ps(0x1450), false));
+        assert!(!lower::early_depth_rule(&StageIo::None, true));
+    }
+
+    /// A name in `VICTORY_EARLY_DEPTH_FOR` matches the container's hash by
+    /// its beginning, as the logs (all 64 digits) and the replay (16) give it.
+    #[test]
+    fn names_match_hashes_by_their_beginning() {
+        let named = ["d16aa6328e7f5025".to_owned(), "00ae3e9b98a0ae26ab".to_owned()];
+        assert!(hash_named(&named, "D16AA6328E7F5025aa"));
+        assert!(hash_named(&named, "00ae3e9b98a0ae26"));
+        assert!(!hash_named(&named, "00ae3e9b"));
+        assert!(!hash_named(&named, "088013d3dd53cab2"));
+        assert!(!hash_named(&[], "d16aa6328e7f5025"));
     }
 }

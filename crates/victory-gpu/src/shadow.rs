@@ -110,7 +110,7 @@ struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: Side,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -131,6 +131,93 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+}
+
+/// The CPU's side of a copy in the card's memory.
+enum Side {
+    /// A buffer in the PC's memory shared with the card (as before).
+    Shared(ID3D12Resource),
+    /// The process's own memory ([`private_sides`]): its address and bytes.
+    Private(usize, usize),
+}
+
+impl Side {
+    /// The buffer, if the side is one.
+    fn resource(&self) -> Option<&ID3D12Resource> {
+        match self {
+            Side::Shared(buffer) => Some(buffer),
+            Side::Private(..) => None,
+        }
+    }
+}
+
+impl Drop for Side {
+    fn drop(&mut self) {
+        if let Side::Private(at, len) = *self {
+            PRIVATE_SIDES.fetch_sub(len as u64, Ordering::Relaxed);
+            // SAFETY: our own allocation (`private_side`), released once.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    }
+}
+
+/// Bytes alive of CPU sides in the process's own memory ([`private_sides`]).
+static PRIVATE_SIDES: AtomicU64 = AtomicU64::new(0);
+
+/// For the PC memory line: the bytes of title buffers' CPU sides that are
+/// the process's own memory, not memory shared with the card.
+pub(crate) fn private_side_bytes() -> u64 {
+    PRIVATE_SIDES.load(Ordering::Relaxed)
+}
+
+/// Whether the CPU's side of a title buffer's copy in the card's memory is
+/// the process's own memory instead of a buffer shared with the card
+/// (`VICTORY_CARD_SIDE_PRIVATE=1`; off by default).
+///
+/// That side is 786-789 MB in every diagnostics run of the prison, the boat
+/// and the opening (`copies alive` less the windows, docs/ram-mapa.md item
+/// 2), all of it committed buffers the system counts as the PC's memory
+/// shared with the card, however little of it the title ever wrote. With
+/// the submission's own sends (`VICTORY_SEND_OWN`, on by default) the card
+/// never reads it: what changed is taken out of it by the CPU into memory of
+/// the submission's own (`crate::host::send`), and what shaders wrote comes
+/// back by the card's compare and fetch. So it need not be a buffer at all.
+/// In memory of our own its pages are taken only once written (title
+/// memory copied in), and the system may page out those nobody touches, as
+/// it may not a buffer shared with the card.
+///
+/// Only with the own sends on and the diagnostics' check of what went up
+/// (`crate::host::upcheck`) off: both of those read the side on the card.
+/// The risk: if the submission's sends cannot be made (no memory for them)
+/// there is no buffer to copy from instead, and what changed does not go
+/// up for that submission (said once in the log). Read once.
+fn private_sides() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_CARD_SIDE_PRIVATE").is_some_and(|v| v == "1");
+        let on = asked && host().is_some_and(|h| h.sends_own_ready());
+        if asked {
+            tracing::info!(
+                on,
+                "title buffers' CPU sides in the process's own memory (VICTORY_CARD_SIDE_PRIVATE=1; needs VICTORY_SEND_OWN on and \
+                 VICTORY_UPCHECK off)"
+            );
+        }
+        on
+    })
+}
+
+/// `len` bytes of the process's own memory, zeroed, for a CPU side.
+fn private_side(len: u64) -> Option<(Side, *mut u8)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let len = usize::try_from(len).ok()?;
+    // SAFETY: a plain allocation of our own.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+    if at.is_null() {
+        return None;
+    }
+    PRIVATE_SIDES.fetch_add(len as u64, Ordering::Relaxed);
+    Some((Side::Private(at as usize, len), at))
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -1572,6 +1659,7 @@ fn workers() -> &'static Workers {
         for i in 0..wide_threads() {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
+                crate::cores::raise_helper();
                 let workers = WORKERS.get().expect("made above");
                 loop {
                     let job = {
@@ -2015,9 +2103,162 @@ fn back_piece(
     Some((first, n))
 }
 
-/// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
-/// compared, changed runs put in, and their bytes.
-static MERGED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: [0]
+/// pages compared, [1] changed runs put in, [2] their bytes, [3] bytes of
+/// title memory read for them, [4] pages read in their written parts only
+/// ([`under_parts`]), [5] pages whose parts left out a changed byte (only
+/// counted with [`under_parts_check`]).
+static MERGED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Whether [`Shadow::merge_under_writes`] reads, of a page the copy took
+/// before, only the 4 KiB parts the journal shows written since
+/// (`VICTORY_UNDER_PARTS=1`; off by default: the whole page, as before).
+/// Read once.
+///
+/// It compares title memory with the copy's reference under the flights'
+/// writes, 64 KiB a page: in the prison walk some 330 pages a frame, 21 MB
+/// read and compared for 3-5 MB that changed (run prisao-s-gravar), 7.8% of
+/// the submitting thread inclusive. A part the title did not write since the
+/// copy took the page is as the copy took it, so it holds no changed byte,
+/// and the refresh already takes only the written parts the same way
+/// (`copy_stale`, `by_parts`). Only pages found by the walk over the
+/// journal's notes ([`stale_walk`], `VICTORY_STALE_WALK=1`) are read so; a page of an answer from the
+/// kernel or the guards, a page never taken, and a page whose parts the
+/// journal does not know are read whole. Ported from Kemerd/VIctory-NVIDIA-RT
+/// e994b9005 and its review fix cdef33923 (the runs of all parts are planned
+/// before any is written).
+fn under_parts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UNDER_PARTS") || under_parts_check())
+}
+
+/// The check of [`under_parts`] (`VICTORY_UNDER_PARTS_CHECK=1`, which turns
+/// it on too; off by default): each page read in parts is read whole as well,
+/// and one whose whole compare finds a changed byte outside the parts is
+/// counted, said, and merged whole. Slower than either; for a run that is to
+/// show the parts leave nothing out. Read once.
+fn under_parts_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UNDER_PARTS_CHECK"))
+}
+
+/// The parts to read of each of the `stale` pages ([`under_parts`]): `took`
+/// says at which asking the copy took each (0: never), and is empty when
+/// the parts are not to be used. `written` is `crate::watch::parts_written`
+/// (a parameter for the tests). A page never taken, and one the journal
+/// names no part of, is read whole.
+fn page_parts(stale: &[usize], took: &[u64], written: impl FnOnce(&[(usize, u64)]) -> Vec<u16>) -> Vec<u16> {
+    if took.len() != stale.len() {
+        return vec![u16::MAX; stale.len()];
+    }
+    let seen: Vec<(usize, u64)> = stale.iter().zip(took).filter(|&(_, &t)| t != 0).map(|(&page, &t)| (page, t)).collect();
+    let mut answers = if seen.is_empty() { Vec::new() } else { written(&seen) }.into_iter();
+    let parts: Vec<u16> = took
+        .iter()
+        .map(|&t| match (t, if t == 0 { None } else { answers.next() }) {
+            (0, _) | (_, None | Some(0)) => u16::MAX,
+            (_, Some(parts)) => parts,
+        })
+        .collect();
+    MERGED[4].fetch_add(parts.iter().filter(|&&p| p != u16::MAX).count() as u64, Ordering::Relaxed);
+    parts
+}
+
+/// The ranges of `[lo, lo + n)` (inside one page) that lie in the parts of
+/// `parts` (bit k: the k-th 4 KiB of the page), parts side by side as one
+/// range, in order. All bits set gives the one range `[lo, lo + n)`.
+fn part_ranges(lo: usize, n: usize, parts: u16) -> Vec<(usize, usize)> {
+    if parts == u16::MAX || n == 0 {
+        return if n == 0 { Vec::new() } else { vec![(lo, lo + n)] };
+    }
+    let base = lo / PAGE * PAGE;
+    let mut ranges = Vec::new();
+    let mut k = 0;
+    while k < PAGE / KERNEL_PAGE {
+        if parts >> k & 1 == 0 {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < PAGE / KERNEL_PAGE && parts >> k & 1 != 0 {
+            k += 1;
+        }
+        let (a, b) = ((base + first * KERNEL_PAGE).max(lo), (base + k * KERNEL_PAGE).min(lo + n));
+        if a < b {
+            ranges.push((a, b));
+        }
+    }
+    ranges
+}
+
+/// For [`under_parts_check`]: title memory `[lo, lo + held.len())` read
+/// whole and compared with `held`. When a changed byte lies outside `ranges`
+/// (what the parts read), the whole page as read is given back to be merged
+/// instead, and the miss counted. None when the parts left nothing out or
+/// the page cannot be read whole.
+fn parts_missed(lo: usize, held: &[u8], ranges: &[(usize, usize)]) -> Option<Vec<u8>> {
+    let mut whole = vec![0u8; held.len()];
+    if !crate::host::read_into(lo as *const u8, &mut whole) {
+        return None;
+    }
+    let inside = |at: usize| ranges.iter().any(|&(a, b)| a <= lo + at && lo + at < b);
+    let missed = changed_runs(&whole, held).into_iter().any(|(r, m)| (r..r + m).any(|at| !inside(at)));
+    if !missed {
+        return None;
+    }
+    let n = MERGED[5].fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            "title bytes under flights' writes: a page read in its written parts had a changed byte outside them at {lo:#x} \
+             (VICTORY_UNDER_PARTS_CHECK=1, {n} so far); it is merged whole"
+        );
+    }
+    Some(whole)
+}
+
+/// The runs of `title` that differ from `held` (offsets in them; `lo` is the
+/// title address of their first byte, `at` its offset in the copy) and, of a
+/// copy in the card's memory, how many of them are a copy of their own (whole
+/// words go up as pairs, all of them in one dispatch, and count for nothing).
+/// Reads only, so that a page of several pieces takes its budget once before
+/// any of them is put in.
+fn piece_runs(card: bool, at: usize, lo: usize, title: &[u8], held: &[u8]) -> (Vec<(usize, usize)>, i64) {
+    if !card {
+        return (changed_runs(title, held), 0);
+    }
+    let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
+    let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
+    let copies = runs.iter().filter(own).count() as i64;
+    (runs, copies)
+}
+
+/// Puts `runs` ([`piece_runs`] of the same bytes) of `title` in, at offset
+/// `at` of copy `id`: of a copy in the card's memory into the reference only
+/// (they go up before the next submission); of the others into the copy
+/// (`data`, its mapping) and the reference, so the compare after the card ran
+/// takes them for the title's and not the shaders'.
+///
+/// # Safety
+/// `data` is the copy's mapping and holds `at + title.len()` bytes.
+unsafe fn apply_piece(card: bool, id: u64, at: usize, data: *mut u8, title: &[u8], held: &mut [u8], runs: &[(usize, usize)]) {
+    if card {
+        let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
+        for &(r, m) in runs {
+            held[r..r + m].copy_from_slice(&title[r..r + m]);
+        }
+        if let Some(was) = was {
+            crate::host::upcheck::note(id, at, &was, held);
+        }
+        return;
+    }
+    for &(r, m) in runs {
+        // SAFETY: inside the copy's mapping (the caller's). The card may be
+        // writing the copy beside these bytes; they are written here and
+        // nothing around them.
+        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), data.add(at + r), m) };
+        held[r..r + m].copy_from_slice(&title[r..r + m]);
+    }
+}
 
 /// Why [`Shadow::merge_under_writes`] last left the caller to wait.
 static STALE_WHY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2039,8 +2280,8 @@ pub(crate) fn stale_why() -> &'static str {
 }
 
 /// [`MERGED`], taken.
-pub(crate) fn merged_stats() -> [u64; 3] {
-    [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
+pub(crate) fn merged_stats() -> [u64; 6] {
+    std::array::from_fn(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
 /// The runs of bytes where `now` differs from `was` (of one length), as
@@ -2671,6 +2912,16 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
+    if stale_walk() {
+        let mut walk = StaleWalk::new(base, copied, a, e);
+        written.iter().for_each(|&(page, write)| walk.note(page, write));
+        return walk.done();
+    }
+    stale_pages_searched(base, copied, a, e, written)
+}
+
+/// [`stale_pages_in`] as it was: a search of `written` for each page.
+fn stale_pages_searched(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
     (a / PAGE..e.div_ceil(PAGE))
         .filter(|&page| page >= base)
         .filter(|&page| match copied.get(page - base) {
@@ -2681,6 +2932,69 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
                 .is_ok_and(|i| written[i].1 > at),
         })
         .collect()
+}
+
+/// Whether [`stale_pages_in`] walks the pages and the journal's notes side by
+/// side, once (`VICTORY_STALE_WALK=1`; off by default until measured in the game: a
+/// binary search of the notes for each page, as before), and [`Shadow::merge_under_writes`] walks
+/// the journal's notes where they lie instead of a list of them made for it.
+/// The same pages either way, by construction: the notes come in page order,
+/// each page once.
+///
+/// The submitting thread looks this way at every page of the ranges flights
+/// may be writing that each submission refreshes, which for the title's
+/// 182 MB buffer is some 2,900 pages a submission: the search was 1.6% of
+/// that thread in the opening (profile intro-s-pfabre, the collect of the
+/// filtered pages), the list of notes and its growth more beside it.
+fn stale_walk() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STALE_WALK"))
+}
+
+/// [`stale_pages_in`] by one walk: the notes of the range (page, asking that
+/// last found it written) are given in page order, each page once, and the
+/// pages between them are decided by the copy alone.
+struct StaleWalk<'a> {
+    base: usize,
+    copied: &'a [u64],
+    /// The first page not decided yet, and the end of the range (both in
+    /// the copy).
+    next: usize,
+    last: usize,
+    stale: Vec<usize>,
+}
+
+impl<'a> StaleWalk<'a> {
+    fn new(base: usize, copied: &'a [u64], a: usize, e: usize) -> Self {
+        let first = (a / PAGE).max(base);
+        let last = e.div_ceil(PAGE).min(base + copied.len()).max(first);
+        StaleWalk { base, copied, next: first, last, stale: Vec::new() }
+    }
+
+    /// Pages up to `to` that have no note: stale if the copy never took them.
+    fn untouched_to(&mut self, to: usize) {
+        let (base, copied) = (self.base, self.copied);
+        self.stale.extend((self.next..to).filter(|&page| copied[page - base] == 0));
+        self.next = self.next.max(to);
+    }
+
+    /// The note of `page`: written last at asking `write`.
+    fn note(&mut self, page: usize, write: u64) {
+        if page < self.next || page >= self.last {
+            return;
+        }
+        self.untouched_to(page);
+        let at = self.copied[page - self.base];
+        if at == 0 || write > at {
+            self.stale.push(page);
+        }
+        self.next = page + 1;
+    }
+
+    fn done(mut self) -> Vec<usize> {
+        self.untouched_to(self.last);
+        self.stale
+    }
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -2787,6 +3101,210 @@ mod parts_tests {
 }
 
 #[cfg(test)]
+mod under_parts_tests {
+    use super::*;
+    use std::sync::atomic::AtomicI64;
+
+    #[test]
+    fn part_ranges_join_neighbours_and_keep_to_the_bounds() {
+        let base = 5 * PAGE;
+        assert_eq!(part_ranges(base, PAGE, u16::MAX), [(base, base + PAGE)]);
+        assert_eq!(part_ranges(base + 8, 16, u16::MAX), [(base + 8, base + 24)]);
+        assert!(part_ranges(base, 0, u16::MAX).is_empty());
+        assert!(part_ranges(base, PAGE, 0).is_empty());
+        assert_eq!(
+            part_ranges(base, PAGE, 0b101),
+            [(base, base + KERNEL_PAGE), (base + 2 * KERNEL_PAGE, base + 3 * KERNEL_PAGE)]
+        );
+        assert_eq!(part_ranges(base, PAGE, 0b1_1000), [(base + 3 * KERNEL_PAGE, base + 5 * KERNEL_PAGE)]);
+        assert_eq!(part_ranges(base, PAGE, 1 << 15), [(base + 15 * KERNEL_PAGE, base + PAGE)]);
+        // A range inside the page: parts cut to it, parts outside it gone.
+        let (lo, n) = (base + KERNEL_PAGE + 100, 2 * KERNEL_PAGE);
+        assert_eq!(part_ranges(lo, n, 0b1111), [(lo, lo + n)]);
+        assert_eq!(part_ranges(lo, n, 0b1001), [(base + 3 * KERNEL_PAGE, lo + n)]);
+        assert!(part_ranges(lo, n, 0b1 | 1 << 8).is_empty());
+    }
+
+    #[test]
+    fn page_parts_read_whole_what_the_journal_cannot_answer() {
+        let stale = [10, 11, 12, 13];
+        // Not used: everything whole, and the journal not asked.
+        assert_eq!(page_parts(&stale, &[], |_| unreachable!()), [u16::MAX; 4]);
+        // Page 11 never taken; the journal says nothing of 13.
+        let parts = page_parts(&stale, &[4, 0, 4, 4], |seen| {
+            assert_eq!(seen, [(10, 4), (12, 4), (13, 4)]);
+            vec![0b10, 0b1100, 0]
+        });
+        assert_eq!(parts, [0b10, u16::MAX, 0b1100, u16::MAX]);
+        // Fewer answers than asked: the rest whole.
+        assert_eq!(page_parts(&stale[..2], &[4, 4], |_| vec![1]), [1, u16::MAX]);
+        // None taken: the journal is not asked.
+        assert_eq!(page_parts(&stale[..1], &[0], |_| unreachable!()), [u16::MAX]);
+    }
+
+    /// Title memory, a copy and its snapshot of three pages, the copy
+    /// starting on a page line, with bytes of the middle page changed in
+    /// the title only inside `written` parts.
+    struct Rig {
+        title: Vec<u8>,
+        start: usize,
+        side: Vec<u8>,
+        held: Vec<u8>,
+    }
+
+    fn rig(seed: u64, written: u16) -> Rig {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let mut title = vec![0u8; 4 * PAGE];
+        let start = (title.as_ptr() as usize).next_multiple_of(PAGE);
+        let off = start - title.as_ptr() as usize;
+        for b in &mut title[off..off + 3 * PAGE] {
+            *b = next() as u8;
+        }
+        let side = title[off..off + 3 * PAGE].to_vec();
+        let held = side.clone();
+        // Changes in the written parts of page 1: single bytes, runs that
+        // cross into the next written part, a whole part.
+        for k in (0..PAGE / KERNEL_PAGE).filter(|k| written >> k & 1 != 0) {
+            let part = off + PAGE + k * KERNEL_PAGE;
+            match next() % 4 {
+                0 => {}
+                1 => title[part + (next() as usize % KERNEL_PAGE)] ^= 0x5a,
+                2 => {
+                    let at = part + KERNEL_PAGE - 3;
+                    let end = if k + 1 < PAGE / KERNEL_PAGE && written >> (k + 1) & 1 != 0 { at + 9 } else { part + KERNEL_PAGE };
+                    title[at..end].iter_mut().for_each(|b| *b = b.wrapping_add(1));
+                }
+                _ => title[part..part + KERNEL_PAGE].iter_mut().for_each(|b| *b = !*b),
+            }
+        }
+        Rig { title, start, side, held }
+    }
+
+    /// The middle page merged with `parts`: the runs, the copy and the
+    /// snapshot after.
+    fn merged(r: &mut Rig, card: bool, parts: u16, lo: usize, n: usize) -> (Option<Vec<(usize, usize)>>, Vec<u8>, Vec<u8>) {
+        let copy = Shadow::unbacked(r.start as u64, r.side.as_mut_ptr(), r.side.len() as u64, card);
+        let left = AtomicI64::new(i64::MAX);
+        // SAFETY: the snapshot holds the copy's length; nothing else writes it.
+        let runs = unsafe { copy.merge_page_under_writes(lo, n, r.held.as_mut_ptr(), &left, parts) }.unwrap();
+        (runs, r.side.clone(), r.held.clone())
+    }
+
+    #[test]
+    fn a_page_read_in_its_written_parts_merges_as_the_whole_page() {
+        let mut changed = false;
+        for (seed, card) in (1..200u64).flat_map(|s| [(s, false), (s, true)]) {
+            let written = (seed.wrapping_mul(0x9e37_79b9) >> 7) as u16 | 1 << (seed % 16);
+            let base = |r: &Rig| r.start + PAGE;
+            let bounds = |r: &Rig, s: u64| match s % 3 {
+                0 => (base(r), PAGE),
+                1 => (base(r) + 100, PAGE - 200),
+                _ => (base(r) + 3 * KERNEL_PAGE + 7, 5 * KERNEL_PAGE),
+            };
+            let mut whole = rig(seed, written);
+            let (lo, n) = bounds(&whole, seed);
+            let a = merged(&mut whole, card, u16::MAX, lo, n);
+            let mut parts = rig(seed, written);
+            let (lo, n) = bounds(&parts, seed);
+            let b = merged(&mut parts, card, written, lo, n);
+            assert_eq!(a, b, "seed {seed}, parts {written:#06x}, card {card}");
+            changed |= a.0.as_ref().is_some_and(|runs| !runs.is_empty());
+        }
+        assert!(changed, "the pages changed somewhere");
+    }
+
+    #[test]
+    fn the_check_merges_whole_what_the_parts_left_out() {
+        // Part 3 changed, the journal said part 0 only.
+        let mut r = rig(7, 0);
+        let lo = r.start + PAGE;
+        let off = lo - r.title.as_ptr() as usize;
+        r.title[off + 3 * KERNEL_PAGE + 5] ^= 1;
+        let missed = parts_missed(lo, &r.held[PAGE..2 * PAGE], &part_ranges(lo, PAGE, 1)).expect("a byte outside the parts");
+        assert_eq!(missed[3 * KERNEL_PAGE + 5], r.title[off + 3 * KERNEL_PAGE + 5]);
+        assert!(parts_missed(lo, &r.held[PAGE..2 * PAGE], &part_ranges(lo, PAGE, 1 << 3)).is_none());
+    }
+
+    /// What reading only the written parts saves (`cargo test -p victory-gpu
+    /// --release --lib under_parts_costs -- --ignored --nocapture`): a page
+    /// with 4 of its 16 parts written, the way the refresh's parts came out
+    /// (29 of 114 MB, `crate::watch::parts_on`). One page in the cache, and
+    /// 512 pages (32 MB of title memory, as much again in the snapshot) one
+    /// after the other, out of the cache as the game's are.
+    #[test]
+    #[ignore]
+    fn under_parts_costs() {
+        let written = 0b0000_0011_0000_0011u16;
+        let mut r = rig(3, written);
+        let (lo, n) = (r.start + PAGE, PAGE);
+        let copy = Shadow::unbacked(r.start as u64, r.side.as_mut_ptr(), r.side.len() as u64, false);
+        let snapshot = r.held.clone();
+        for (name, parts) in [("whole", u16::MAX), ("parts", written), ("whole", u16::MAX), ("parts", written)] {
+            let rounds = 4000;
+            let began = std::time::Instant::now();
+            for _ in 0..rounds {
+                r.held.copy_from_slice(&snapshot);
+                let left = AtomicI64::new(i64::MAX);
+                // SAFETY: as in `merged`.
+                std::hint::black_box(unsafe { copy.merge_page_under_writes(lo, n, r.held.as_mut_ptr(), &left, parts) }.unwrap());
+            }
+            let reset = std::time::Instant::now();
+            for _ in 0..rounds {
+                r.held.copy_from_slice(&snapshot);
+                std::hint::black_box(&r.held);
+            }
+            // The merges less the snapshot's reset each round.
+            let us = reset.duration_since(began).saturating_sub(reset.elapsed()).as_secs_f64() * 1e6 / rounds as f64;
+            println!("{name}, one page in the cache: {us:.2} us a 64 KiB page");
+        }
+        const PAGES: usize = 512;
+        let mut title = vec![0u8; (PAGES + 1) * PAGE];
+        let start = (title.as_ptr() as usize).next_multiple_of(PAGE);
+        let off = start - title.as_ptr() as usize;
+        for (i, b) in title[off..off + PAGES * PAGE].iter_mut().enumerate() {
+            *b = (i * 7 + i / 4096) as u8;
+        }
+        let mut side = title[off..off + PAGES * PAGE].to_vec();
+        let mut held = side.clone();
+        let copy = Shadow::unbacked(start as u64, side.as_mut_ptr(), side.len() as u64, false);
+        // A byte of the snapshot changed in each written part of each page
+        // (the title wrote there), or none.
+        let mark = |held: &mut [u8]| {
+            for page in 0..PAGES {
+                for k in (0..16).filter(|k| written >> k & 1 != 0) {
+                    held[page * PAGE + k * KERNEL_PAGE + 100] ^= 0xff;
+                }
+            }
+        };
+        for (name, parts) in [("whole", u16::MAX), ("parts", written)] {
+            for changed in [false, true, false, true] {
+                if changed {
+                    mark(&mut held);
+                }
+                let began = std::time::Instant::now();
+                for page in 0..PAGES {
+                    let left = AtomicI64::new(i64::MAX);
+                    // SAFETY: as in `merged`.
+                    let _ = std::hint::black_box(unsafe {
+                        copy.merge_page_under_writes(start + page * PAGE, PAGE, held.as_mut_ptr(), &left, parts)
+                    });
+                }
+                let us = began.elapsed().as_secs_f64() * 1e6 / PAGES as f64;
+                let what = if changed { "a byte changed in each written part" } else { "nothing changed" };
+                println!("{name}, {PAGES} pages out of the cache, {what}: {us:.2} us a 64 KiB page");
+            }
+        }
+        drop(title);
+    }
+}
+
+#[cfg(test)]
 mod stale_tests {
     use super::*;
 
@@ -2802,6 +3320,93 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+    }
+
+    /// A copy's pages and the journal's notes of them, made up: `pages`
+    /// pages from page `base`, some never taken, notes on about a third,
+    /// some of them older than the copy's and some newer, and notes on pages
+    /// before and after the copy.
+    fn made_up(seed: u64, base: usize, pages: usize) -> (Vec<u64>, Vec<(usize, u64)>) {
+        let mut x = seed | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let copied: Vec<u64> = (0..pages).map(|_| if next() % 10 == 0 { 0 } else { 100 + next() % 50 }).collect();
+        let written: Vec<(usize, u64)> = (base.saturating_sub(5)..base + pages + 5)
+            .filter_map(|page| {
+                let r = next();
+                (r % 3 == 0).then_some((page, 100 + (r >> 8) % 60))
+            })
+            .collect();
+        (copied, written)
+    }
+
+    /// The walk (`VICTORY_STALE_WALK`) finds the pages the search for each
+    /// page found, in the same order, for ranges in, across and outside a
+    /// copy, partial pages at both ends, and notes before, among and after.
+    #[test]
+    fn the_walk_finds_what_the_search_found() {
+        let at = |page: usize| page * PAGE;
+        for seed in 1..200u64 {
+            let (base, pages) = (0x400 + seed as usize, 1 + (seed as usize * 37) % 300);
+            let (copied, written) = made_up(seed, base, pages);
+            for (a, e) in [
+                (at(base), at(base + pages)),
+                (at(base) + 100, at(base + pages) - 100),
+                (at(base.saturating_sub(3)), at(base + pages + 3)),
+                (at(base + pages / 2) + 1, at(base + pages / 2) + 2),
+                (at(base + pages + 1), at(base + pages + 4)),
+                (at(base.saturating_sub(4)), at(base.saturating_sub(1))),
+            ] {
+                let searched = stale_pages_searched(base, &copied, a, e, &written);
+                let mut walk = StaleWalk::new(base, &copied, a, e);
+                // As the journal gives them: those in the range's pages.
+                for &(page, write) in written.iter().filter(|&&(p, _)| p >= a / PAGE && p < e.div_ceil(PAGE)) {
+                    walk.note(page, write);
+                }
+                assert_eq!(walk.done(), searched, "seed {seed}, range {a:#x}..{e:#x}");
+                // And given every note, the journal's order beyond the range.
+                let mut walk = StaleWalk::new(base, &copied, a, e);
+                written.iter().for_each(|&(page, write)| walk.note(page, write));
+                assert_eq!(walk.done(), searched, "seed {seed}, all notes, range {a:#x}..{e:#x}");
+            }
+        }
+    }
+
+    /// What each way costs for a range as large as the title's 182 MB buffer
+    /// (2,920 pages), notes on a third of them. Prints microseconds a range.
+    #[test]
+    #[ignore = "a measurement: cargo test -p victory-gpu --release --lib stale_walk_costs -- --ignored --nocapture"]
+    fn stale_walk_costs() {
+        let (base, pages) = (0x10_0000, 2920);
+        let (copied, written) = made_up(7, base, pages);
+        let (a, e) = (base * PAGE, (base + pages) * PAGE);
+        const ROUNDS: u32 = 2000;
+        let began = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..ROUNDS {
+            n += std::hint::black_box(stale_pages_searched(base, &copied, a, e, std::hint::black_box(&written))).len();
+        }
+        let searched = began.elapsed();
+        let began = std::time::Instant::now();
+        let mut m = 0;
+        for _ in 0..ROUNDS {
+            let mut walk = StaleWalk::new(base, &copied, a, e);
+            std::hint::black_box(&written).iter().for_each(|&(page, write)| walk.note(page, write));
+            m += std::hint::black_box(walk.done()).len();
+        }
+        let walked = began.elapsed();
+        assert_eq!(n, m);
+        eprintln!(
+            "stale pages of a range of {pages} pages ({} notes, {} stale): searched {:.1} us, walked {:.1} us",
+            written.len(),
+            n / ROUNDS as usize,
+            searched.as_secs_f64() * 1e6 / f64::from(ROUNDS),
+            walked.as_secs_f64() * 1e6 / f64::from(ROUNDS)
+        );
     }
 }
 
@@ -3590,17 +4195,44 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
-                note_stale(1);
-                return true;
-            };
-            let stale: Vec<usize> = {
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+            // (With `stale_walk`: the journal's notes walked where they lie
+            // when the submission's asking holds the range, as `writes` would
+            // answer from them; the copy's lock first, as `nothing_new`
+            // takes the two.)
+            // With `under_parts`, the walk also gives the asking each stale
+            // page was taken at, read under the same lock as the walk: a
+            // refresh that took the page since would make the parts asked
+            // for too few for the snapshot, which is older.
+            let walked = stale_walk()
+                .then(|| {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut walk = StaleWalk::new(base, &copied, a, e);
+                    crate::watch::asked_each(a, e, |page, write| walk.note(page, write)).map(|now| {
+                        let stale = walk.done();
+                        let took: Vec<u64> = if under_parts() { stale.iter().map(|&page| copied[page - base]).collect() } else { Vec::new() };
+                        (now, stale, took)
+                    })
+                })
+                .flatten();
+            let (now, stale, took) = match walked {
+                Some(found) => found,
+                None => {
+                    let Some((now, written)) = crate::watch::writes(a, e, true) else {
+                        note_stale(1);
+                        return true;
+                    };
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    (now, stale_pages_in(base, &copied, a, e, &written), Vec::new())
+                }
             };
             if stale.is_empty() {
                 continue;
             }
+            // The parts of each page the title wrote since the copy took it
+            // ([`under_parts`]); the whole page where it never took it, where
+            // the answer was not the journal's (`took` empty) and where the
+            // journal says none (it noted the page, so it does not know).
+            let parts = page_parts(&stale, &took, crate::watch::parts_written);
             // The lock of the copy's reference (the snapshot, or the
             // CPU's side of a copy in the card's memory), from before
             // title memory is read until the title's bytes are in: with
@@ -3635,7 +4267,7 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left, parts[i]) };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -3686,8 +4318,15 @@ impl Shadow {
 
     /// Of [`Shadow::merge_under_writes`]: title memory `[lo, lo + n)`, in one
     /// page, compared with the reference, which begins at `held`, and put in.
-    /// The runs that changed, none if it cannot be read, and an error if
-    /// there were more to copy one by one than `left`.
+    /// The runs that changed (offsets from `lo`), none if it cannot be read,
+    /// and an error if there were more to copy one by one than `left`.
+    ///
+    /// `parts` (a bit for each 4 KiB of the page, [`under_parts`]) names the
+    /// parts the title wrote since the copy took the page; only those are
+    /// read and compared, each run of them as one piece. The others are as
+    /// the copy took them, so they hold no changed byte, and the runs are
+    /// the ones the whole page gives. All bits set is the whole page, as it
+    /// always was.
     ///
     /// # Safety
     /// The reference holds the copy's length, and nothing else writes these
@@ -3698,6 +4337,7 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
+        parts: u16,
     ) -> Result<Option<Vec<(usize, usize)>>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3705,40 +4345,53 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let title = &mut title[..n];
-            if !crate::host::read_into(lo as *const u8, title) {
-                return Ok(None);
+            let start = self.start as usize;
+            let card = self.card.is_some();
+            let mut ranges = part_ranges(lo, n, parts);
+            // Each range is read to its place, and none is compared until
+            // all are read: one that cannot be leaves the page as it is, as
+            // a page that cannot be read did.
+            for &(a, b) in &ranges {
+                if !crate::host::read_into(a as *const u8, &mut title[a - lo..b - lo]) {
+                    return Ok(None);
+                }
+            }
+            if parts != u16::MAX && under_parts_check() {
+                // SAFETY: the caller's.
+                let whole = unsafe { std::slice::from_raw_parts(held.add(lo - start), n) };
+                if let Some(read) = parts_missed(lo, whole, &ranges) {
+                    ranges = vec![(lo, lo + n)];
+                    title.copy_from_slice(&read);
+                }
             }
             MERGED[0].fetch_add(1, Ordering::Relaxed);
-            let at = lo - self.start as usize;
-            // SAFETY: the caller's.
-            let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
-            if self.card.is_some() {
-                // Whole words go up as pairs, all of them in one
-                // dispatch: only what is a copy of its own counts.
-                let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
-                let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
-                let copies = runs.iter().filter(own).count() as i64;
-                if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
-                    return Err(());
-                }
-                let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
-                for &(r, m) in &runs {
-                    held[r..r + m].copy_from_slice(&title[r..r + m]);
-                }
-                if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
-                }
-                return Ok(Some(runs));
+            MERGED[3].fetch_add(ranges.iter().map(|&(a, b)| (b - a) as u64).sum(), Ordering::Relaxed);
+            // The runs of every range and the copies they cost first, then
+            // the budget once for the page, then the writes: an error
+            // halfway would leave the reference holding runs of the page
+            // that the caller never hears of, and they would never go up.
+            let mut planned = Vec::with_capacity(ranges.len());
+            let mut copies = 0;
+            for &(a, b) in &ranges {
+                // SAFETY: the caller's, for a range inside `[lo, lo + n)`.
+                let held = unsafe { std::slice::from_raw_parts(held.add(a - start), b - a) };
+                let (runs, own) = piece_runs(card, a - start, a, &title[a - lo..b - lo], held);
+                copies += own;
+                planned.push(runs);
             }
-            let runs = changed_runs(title, held);
-            for &(r, m) in &runs {
-                // SAFETY: inside the copy's mapping. The card may be
-                // writing the copy beside these bytes; they are
-                // written here and nothing around them.
-                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                held[r..r + m].copy_from_slice(&title[r..r + m]);
+            if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
+                return Err(());
             }
-            Ok(Some(runs))
+            let mut all = Vec::new();
+            for (&(a, b), runs) in ranges.iter().zip(planned) {
+                // SAFETY: the caller's, for a range inside `[lo, lo + n)`.
+                let held = unsafe { std::slice::from_raw_parts_mut(held.add(a - start), b - a) };
+                // SAFETY: the copy's mapping, at the range's offset.
+                unsafe { apply_piece(card, self.id, a - start, self.data, &title[a - lo..b - lo], held, &runs) };
+                // Offsets from `lo`, as the caller counts them.
+                all.extend(runs.into_iter().map(|(r, m)| (a - lo + r, m)));
+            }
+            Ok(Some(all))
         })
     }
 
@@ -3824,11 +4477,12 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // (The notes in a list this thread keeps: `watch::notes_kept`.)
+            let refreshed = crate::watch::writes_with(from, to, true, |now, written| {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3836,6 +4490,9 @@ impl Shadow {
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from).saturating_sub(copied) as u64);
                 }
+                copied
+            });
+            if let Some(copied) = refreshed {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
@@ -4257,12 +4914,13 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side (PC memory) if it is a
+    /// buffer (not with [`private_sides`]), the card side's bytes from
+    /// before if made yet, and their size.
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.resource(), before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4484,6 +5142,44 @@ impl Shadow {
 }
 
 #[cfg(test)]
+mod side_tests {
+    use super::*;
+
+    #[test]
+    fn a_private_side_is_zeroed_memory_of_our_own_given_back_when_dropped() {
+        let before = private_side_bytes();
+        let (side, at) = private_side(3 << 16).expect("memory");
+        assert!(side.resource().is_none(), "nothing the card could copy from");
+        assert_eq!(private_side_bytes() - before, 3 << 16);
+        // SAFETY: the allocation, 3 * 64 KiB.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(at, 3 << 16) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        bytes[(3 << 16) - 1] = 7;
+        drop(side);
+        assert_eq!(private_side_bytes(), before);
+    }
+
+    #[test]
+    fn committed_memory_is_found_anywhere_in_a_range() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE};
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree};
+        const LEN: usize = 8 << 16;
+        // SAFETY: plain allocations of our own, inside the reservation.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_NOACCESS) as u64;
+            assert_ne!(at, 0);
+            assert!(!any_committed(at, LEN as u64), "reserved only");
+            assert!(!VirtualAlloc((at + (5 << 16)) as *const _, 1 << 16, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(any_committed(at, LEN as u64), "one page late in the range");
+            assert!(!any_committed(at, 5 << 16), "the range before it");
+            assert_ne!(VirtualFree((at + (5 << 16)) as *mut _, 1 << 16, MEM_DECOMMIT), 0);
+            assert!(!any_committed(at, LEN as u64), "decommitted again");
+            assert_ne!(VirtualFree(at as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod touched_tests {
     use super::*;
 
@@ -4554,7 +5250,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: Side::Shared(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -4711,7 +5407,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: super::Side::Shared(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -4973,10 +5669,13 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 }
 
 /// The title buffer holding `address`, as (start, length), without making
-/// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(feature = "diagnostics")]
+/// its copy (which buffer a dropped program's root view names; how far a
+/// decoration bake's root view goes, `crate::bake`). Under the map's read
+/// lock: [`buffers`] would count the map as changed.
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    BUFFERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -5065,6 +5764,9 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    // (The ask, for [`made_apart`] to make again: `len` names the
+    // buffer's length below.)
+    let len_asked = len;
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5120,55 +5822,151 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                me: Default::default(),
-                    size,
-                };
-                (on_card, Some(card))
-            }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+        if make_apart() {
+            drop(map);
+            return made_apart(key, len, size, (address, len_asked, any));
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = make_copy(key.0, len, size)?;
         if shadow.card.is_some() {
             card_joins(&shadow);
         }
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// Whether a title buffer's copy is made with the map of buffers let go
+/// (`VICTORY_MAKE_APART=1`; off by default: made under its write lock, as
+/// before).
+///
+/// Making one is two buffers created, made resident and waited for until
+/// the card has them mapped ([`crate::host::resident`], [`crate::host::mapped`]):
+/// a millisecond or more. Under the write lock every thread that looks a
+/// buffer up waits for it, and so do the title's threads that create or
+/// release buffers ([`register`]). In the opening's first scene (run
+/// intro-fim-1, 28 Nov, 10:49:12 to :22) 3,478 copies in the card's memory
+/// were made in ten seconds, beside 10,000 waits for new memory (1.9 s) and
+/// 8,800 for mappings (0.6 s); the threads that translate lists worked 4.5 s
+/// a frame for 13,359 calls, and the card stood 608 ms a frame with nothing
+/// of ours because the title had not submitted.
+fn make_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MAKE_APART"))
+}
+
+/// The buffers ([`BUFFERS`]'s keys) whose copies a thread is making with
+/// [`make_apart`]; others asking for one of them wait on [`MADE_APART`].
+static MAKING_APART: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+static MADE_APART: std::sync::Condvar = std::sync::Condvar::new();
+
+/// [`lookup`]'s making of the copy of the buffer `key` (`len` bytes, the
+/// host buffer `size`) with the map let go ([`make_apart`]). One thread makes
+/// a buffer's copy; another asking for it meanwhile waits for that and asks
+/// again. The copy goes into the map if the buffer is still there as it was
+/// and has none yet; else it is dropped and the ask (`again`: address,
+/// length, any) is made anew.
+fn made_apart(key: (u64, usize), len: u64, size: u64, again: (u64, u64, bool)) -> Option<Arc<Shadow>> {
+    {
+        let mut making = MAKING_APART.lock().unwrap_or_else(|e| e.into_inner());
+        if making.contains(&key) {
+            while making.contains(&key) {
+                making = MADE_APART.wait(making).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(making);
+            return lookup(again.0, again.1, again.2);
+        }
+        making.push(key);
+    }
+    let made = make_copy(key.0, len, size);
+    let out = {
+        let mut map = buffers();
+        match map.get_mut(&key) {
+            Some(entry) if entry.end == key.0 + len => {
+                if entry.shadow.is_none()
+                    && let Some(shadow) = &made
+                {
+                    if shadow.card.is_some() {
+                        card_joins(shadow);
+                    }
+                    entry.shadow = Some(shadow.clone());
+                }
+                Some(entry.shadow.clone())
+            }
+            // Released (or another buffer at the place) meanwhile.
+            _ => None,
+        }
+    };
+    {
+        let mut making = MAKING_APART.lock().unwrap_or_else(|e| e.into_inner());
+        making.retain(|k| *k != key);
+    }
+    MADE_APART.notify_all();
+    match out {
+        Some(found) => found,
+        None => lookup(again.0, again.1, again.2),
+    }
+}
+
+/// The copy of title buffer memory `[start, start + len)`, in a host buffer
+/// of `size` bytes (and in the card's memory too, if [`card_for`] gives it
+/// room); not yet in the map.
+fn make_copy(start: u64, len: u64, size: u64) -> Option<Arc<Shadow>> {
+    // With `private_sides` the buffer in the PC's memory is made only
+    // for a copy that has no card side: a card copy's CPU side is then
+    // memory of our own.
+    let early = if private_sides() { None } else { Some(host()?.shared_buffer(size)?) };
+    let on_card = card_for(size);
+    let (side, data) = match (early, &on_card) {
+        (Some((buffer, data)), _) => (Side::Shared(buffer), data),
+        (None, Some(_)) => match private_side(size) {
+            Some(made) => made,
+            None => {
+                CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                return None;
+            }
+        },
+        (None, None) => {
+            let (buffer, data) = host()?.shared_buffer(size)?;
+            (Side::Shared(buffer), data)
+        }
+    };
+    if let Some(buffer) = side.resource() {
+        crate::host::name(buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    }
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match on_card {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+            if crate::pipeline::quiet_firsts() {
+                tracing::debug!(start = format_args!("{start:#x}"), len, "a buffer's host copy is in the card's memory");
+            } else {
+                tracing::info!(start = format_args!("{start:#x}"), len, "a buffer's host copy is in the card's memory");
+            }
+            let card = Card {
+                staging: side,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                me: Default::default(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        // (Always a buffer: made above when there is no card side.)
+        None => (side.resource()?.clone(), None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(start = format_args!("{start:#x}"), len, "large buffer copied to the host");
+    } else {
+        tracing::debug!(start = format_args!("{start:#x}"), len, "buffer copied to the host");
+    }
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(Arc::new(shadow))
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -5261,6 +6059,73 @@ fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> 
         .max_by_key(|&(start, bytes)| (bytes, std::cmp::Reverse(start)))
 }
 
+/// Whether an ask takes a window that is there already and holds its range,
+/// instead of making the window its range names (`VICTORY_WINDOW_SHARE`;
+/// unset or `0`: off, each ask its named window, as before).
+///
+/// The same title memory lay in more than one window, each a copy in the
+/// PC's memory filled from it: an ask across a 4 MiB line names a window of
+/// both cells, and asks in either cell alone their own. Measured with the
+/// memory line (diagnostics runs of 2026-11-27 and 28): 6,848 MB of windows
+/// over 5,228 MB of title memory on the boat, 5,020 over 3,984 in the
+/// opening, 3,656 over 3,480 in the prison.
+///
+/// Of the windows that hold the ask, the oldest is taken ([`Shadow::id`]).
+/// A descriptor slot shows the copy its view found when it was made, and the
+/// pass that brings it up to date looks the view up again
+/// (`descriptor::host::buffer_copy`): both must find the same copy. The
+/// oldest that holds a range stays the oldest for as long as it lives (and
+/// the slot keeps it alive): a window made later is younger. (The longest
+/// would not: one made later can be longer.) A window that holds the range
+/// already keeps a new one from being made; those that lay over each other
+/// before stay until nothing holds them.
+///
+/// `=1`: any window that holds the range. A view then lies at another
+/// offset in its copy where the window begins in a cell below, and one
+/// whose offset is off its elements gets a copy of its own bytes
+/// (`descriptor::host::view_home`, [`exact`]), as such views always did.
+/// `=2`: only windows that begin where the named one would (the longer ones
+/// from the same line): no view's offset changes; less memory is shared.
+fn share() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_WINDOW_SHARE").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// The longest window made so far: how far below an ask a window that
+/// holds it may begin.
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+
+/// Of `windows` ((start, bytes), id; in order of start), the oldest (least
+/// id) that holds `[address, end)`; only those beginning at `from` if given.
+fn oldest_holder(windows: impl Iterator<Item = ((u64, u64), u64)>, address: u64, end: u64, from: Option<u64>) -> Option<(u64, u64)> {
+    windows
+        .filter(|&((start, bytes), _)| start <= address && start + bytes >= end && from.is_none_or(|f| f == start))
+        .min_by_key(|&(_, id)| id)
+        .map(|(key, _)| key)
+}
+
+/// [`oldest_holder`] in the table of windows, for an ask whose named window
+/// is `named`.
+fn shared_window(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    address: u64,
+    end: u64,
+    named: (u64, u64),
+) -> Option<Arc<Shadow>> {
+    let (low, from) = match share() {
+        1 => (address.saturating_sub(LONGEST.load(Ordering::Relaxed)), None),
+        2 => (named.0, Some(named.0)),
+        _ => return None,
+    };
+    let there = map.range((low, 0)..=(address, u64::MAX)).map(|(key, s)| (*key, s.id));
+    let key = oldest_holder(there, address, end, from)?;
+    map.get(&key).cloned()
+}
+
 /// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
 /// tails): only then is there more than one window to choose from.
 fn fine() -> bool {
@@ -5277,9 +6142,76 @@ pub(crate) fn window_cover() -> u64 {
     cover(loose.keys().copied())
 }
 
+/// For the PC memory line (`crate::ram`, release builds too): windows alive
+/// and their bytes, the bytes of title memory they lie over (each byte
+/// once), and those a descriptor slot holds (a slot keeps the host buffer
+/// it views, `HostHeap::kept`) and their bytes. Under the read lock: the
+/// lookups go on meanwhile.
+///
+/// Then two measures of what could still be cut, each the most a change of
+/// docs/ram-mapa.md section 4 could take: the bytes of the windows' pages
+/// ever copied (the rest is zeros nothing wrote, what windows committed
+/// only where copied would not hold: 4.4), and the windows, and their
+/// bytes, whose title memory has no committed page left, then the bytes of
+/// those of them a slot holds (a slot of a view of memory the title let go:
+/// what the console would read there is stale, and only such windows could
+/// be let go under a slot without taking anything a shader reads: 4.6).
+pub(crate) fn ram_windows() -> [u64; 9] {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut out = [loose.len() as u64, 0, cover(loose.keys().copied()), 0, 0, 0, 0, 0, 0];
+    for s in loose.values() {
+        out[1] += s.len;
+        let slotted = crate::host::references(&s.buffer) > 1;
+        if slotted {
+            out[3] += 1;
+            out[4] += s.len;
+        }
+        let pages = s.copied.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|&&at| at != 0).count() as u64;
+        out[5] += (pages * PAGE as u64).min(s.len);
+        if s.place.is_none() && !any_committed(s.start, s.len) {
+            out[6] += 1;
+            out[7] += s.len;
+            if slotted {
+                out[8] += s.len;
+            }
+        }
+    }
+    out
+}
+
+/// Whether any page of `[start, start + len)` is committed memory of the
+/// process (title memory lives in it).
+fn any_committed(start: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let end = start.saturating_add(len);
+    let mut at = start;
+    while at < end {
+        // SAFETY: a plain structure of integers and pointers, all zeros valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query about our own address space into our structure.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 {
+            return false;
+        }
+        if info.State == MEM_COMMIT {
+            return true;
+        }
+        let next = info.BaseAddress as u64 + info.RegionSize as u64;
+        if next <= at {
+            return false;
+        }
+        at = next;
+    }
+    false
+}
+
+/// Host copies alive and the bytes of title memory they copy ([`LIVE`]).
+pub(crate) fn alive() -> [u64; 2] {
+    [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
 /// The bytes `windows` (start, bytes; in order of start) lie over, each
 /// byte once.
-#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
     let (mut covered, mut reached) = (0, 0);
     for (start, bytes) in windows {
@@ -5388,7 +6320,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        staging: Side::Shared(staging),
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
@@ -5427,9 +6359,10 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
-            note(shadow);
-            return Some(shadow.clone());
+        let there = if share() > 0 { shared_window(&map, address, end, named) } else { map.get(&named).cloned() };
+        if let Some(shadow) = there {
+            note(&shadow);
+            return Some(shadow);
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
@@ -5443,12 +6376,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         holder(there, address, end).unwrap_or(named)
     } else {
+        // (One may have been made since the look above.)
+        if let Some(shadow) = shared_window(&map, address, end, named) {
+            note(&shadow);
+            return Some(shadow);
+        }
         named
     };
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
     }
+    // How far below an ask a window that holds it may begin (`share`).
+    LONGEST.fetch_max(len, Ordering::Relaxed);
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
@@ -5478,7 +6418,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: Side::Shared(buffer),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5594,8 +6534,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, oldest_holder,
+        resolve_card_limits, tail_of, window_of,
     };
 
     #[test]
@@ -5647,6 +6587,25 @@ mod window_tests {
         // Of two as long, the one that begins lower.
         let two = [(cell + 0x8_0000, 0x8_0000), (cell + 0x4_0000, 0x8_0000)];
         assert_eq!(holder(two.into_iter(), ask, end), Some((cell + 0x4_0000, 0x8_0000)));
+    }
+
+    /// A shared window is the oldest that holds the ask, and stays the one
+    /// found when younger, longer ones are made.
+    #[test]
+    fn a_shared_window_is_the_oldest_that_holds_the_ask() {
+        let cell = 0xd_1200_0000u64;
+        let (ask, end) = (WINDOW + cell + 0x1000, WINDOW + cell + 0x2000);
+        // The named one is the second cell's; one of both cells holds it too.
+        let there = [((cell, 2 * WINDOW), 7u64), ((cell + WINDOW, WINDOW), 9), ((cell, WINDOW), 3)];
+        assert_eq!(oldest_holder(there.into_iter(), ask, end, None), Some((cell, 2 * WINDOW)));
+        // A younger, longer one made later is passed over.
+        let more = [((cell, 2 * WINDOW), 7u64), ((cell, 3 * WINDOW), 12), ((cell + WINDOW, WINDOW), 9)];
+        assert_eq!(oldest_holder(more.into_iter(), ask, end, None), Some((cell, 2 * WINDOW)));
+        // From the named one's line only.
+        assert_eq!(oldest_holder(more.into_iter(), ask, end, Some(cell + WINDOW)), Some((cell + WINDOW, WINDOW)));
+        // None that holds all of it.
+        let short = [((cell + WINDOW, 0x1800), 1u64)];
+        assert_eq!(oldest_holder(short.into_iter(), ask, end, None), None);
     }
 
     /// What windows lie over counts each byte once.

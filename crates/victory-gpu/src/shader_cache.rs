@@ -37,6 +37,19 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+fn mix_switch(
+    bytes: &mut Vec<u8>,
+    name: &str,
+    read: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+) {
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(b'=');
+    if let Some(value) = read(name) {
+        bytes.extend_from_slice(value.as_encoded_bytes());
+    }
+    bytes.push(0);
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -71,6 +84,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_WIDE_FOR",
             "VICTORY_WAVE_PAIRED",
             "VICTORY_WAVE_PAIRED_FOR",
+            "VICTORY_WAVE_PAIRED_MASKS",
             "VICTORY_WAVE_EARLY_OUTS",
             "VICTORY_WAVE_SELECTIVE_SKIPS",
             "VICTORY_WAVE_EARLY_OUTS_EXCHANGE",
@@ -83,17 +97,21 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // Opt-in Wave32 LDS hazard analysis and write-only compatibility switch.
+            "VICTORY_LDS_ANALYZE",
+            "VICTORY_LDS_WRITE_ONLY_OK",
+            // Which pixel programs declare the console's early depth test.
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_EARLY_DEPTH_FOR",
+            // Which pixel programs read a fill value for samples of all zeros, and which.
+            "VICTORY_NULL_FILL_FOR",
+            "VICTORY_NULL_FILL_VALUE",
             // Whether the ray-tracing node test always misses.
             "VICTORY_RT_MISS",
             // Which walks of the title's structure become host ray queries.
             "VICTORY_RT_QUERY",
         ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
+            mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
@@ -129,8 +147,12 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let paired = paired_first(c);
-        victory_shader::emit::with_paired_first(paired, || {
-            victory_shader::emit::with_wide_first(wide_first(c), || victory_shader::emit::translate(c))
+        victory_shader::emit::with_null_fill_named(null_fill_named(c), || {
+            victory_shader::emit::with_early_depth_named(early_depth_named(c), || {
+                victory_shader::emit::with_paired_first(paired, || {
+                    victory_shader::emit::with_wide_first(wide_first(c), || victory_shader::emit::translate(c))
+                })
+            })
         })
         .map_err(|e| e.to_string())
     };
@@ -165,6 +187,22 @@ fn wide_first(container: &[u8]) -> bool {
 /// (`victory_shader::emit::with_paired_first`). Off unless named.
 fn paired_first(container: &[u8]) -> bool {
     victory_shader::emit::paired_names_any() && victory_shader::emit::paired_named(&blake3::hash(container).to_hex())
+}
+
+/// Whether `container` is one of the programs named in `VICTORY_EARLY_DEPTH_FOR` (as in
+/// `VICTORY_WAVE_WIDE_FOR`): a pixel program among them that the console depth-tests before it
+/// runs declares that test on the host (`victory_shader::emit::with_early_depth_named`). None
+/// unless named.
+fn early_depth_named(container: &[u8]) -> bool {
+    victory_shader::emit::early_depth_names_any()
+        && victory_shader::emit::early_depth_named(&blake3::hash(container).to_hex())
+}
+
+/// Whether `container` is one of the programs named in `VICTORY_NULL_FILL_FOR`
+/// (`victory_shader::emit::with_null_fill_named`). None unless named.
+fn null_fill_named(container: &[u8]) -> bool {
+    victory_shader::emit::null_fill_names_any()
+        && victory_shader::emit::null_fill_named(&blake3::hash(container).to_hex())
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -491,5 +529,26 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn lds_switches_change_translation_key() {
+        let hash_with = |analyze: Option<&str>, write_only: Option<&str>| {
+            let mut bytes = Vec::new();
+            for name in ["VICTORY_LDS_ANALYZE", "VICTORY_LDS_WRITE_ONLY_OK"] {
+                mix_switch(&mut bytes, name, |n| match n {
+                    "VICTORY_LDS_ANALYZE" => analyze.map(std::ffi::OsString::from),
+                    "VICTORY_LDS_WRITE_ONLY_OK" => write_only.map(std::ffi::OsString::from),
+                    _ => None,
+                });
+            }
+            *blake3::hash(&bytes).as_bytes()
+        };
+        let k_default = hash_with(None, None);
+        let k_analyze = hash_with(Some("1"), None);
+        let k_both = hash_with(Some("1"), Some("1"));
+        assert_ne!(k_default, k_analyze);
+        assert_ne!(k_analyze, k_both);
+        assert_ne!(k_default, k_both);
     }
 }
