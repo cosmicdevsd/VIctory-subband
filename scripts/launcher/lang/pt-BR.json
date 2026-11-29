@@ -54,6 +54,7 @@
   "group.image": "Imagem",
   "group.light": "Luz",
   "group.performance": "Desempenho",
+  "group.memory": "Memória",
   "group.diagnostics": "Diagnóstico",
 
   "common.on": "Ligado",
@@ -115,6 +116,13 @@
   "option.jobs.value.8": "8",
   "option.jobs.value.12": "12",
   "option.jobs.value.20": "20",
+
+  "option.low_vram.label": "Pouca memória de vídeo (6 GB)",
+  "option.low_vram.hint": "Usa saída em 720p e reduz o uso de memória de vídeo",
+  "option.low_ram.label": "Pouca RAM (16 GB)",
+  "option.low_ram.hint": "Usa janelas de memória e caches menores para poupar RAM",
+  "option.in_place.label": "Memória do jogo na placa (experimental)",
+  "option.in_place.hint": "A placa lê a memória do jogo diretamente para poupar RAM",
 
   "option.build.label": "Build",
   "option.build.hint": "A build normal, ou a com diagnóstico",

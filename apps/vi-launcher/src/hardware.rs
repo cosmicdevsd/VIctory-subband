@@ -1,7 +1,8 @@
-//! What the PC has, so the launcher sets it by itself: the card's memory
-//! (for `VICTORY_MEMORY_CARD_MB`) and the CPU's threads (the `--jobs` of the
-//! preparing steps).
+//! What the PC has: memory sizes for the profile hints and the card's
+//! `VICTORY_MEMORY_CARD_MB`, and the CPU's threads for the preparing steps' `--jobs`.
 use std::sync::OnceLock;
+
+const GIB: u64 = 1 << 30;
 
 /// Every logical CPU: the preparing steps (translating the shaders, warming
 /// the pipelines) use the whole CPU.
@@ -15,12 +16,43 @@ pub fn vram() -> Option<u64> {
     *VRAM.get_or_init(detect)
 }
 
+/// Suggest a profile only when the relevant memory size is known.
+pub fn memory_profile_recommended(id: &str) -> bool {
+    match id {
+        "low_vram" => vram().is_some_and(|bytes| bytes <= 6 * GIB),
+        "low_ram" => ram().is_some_and(|bytes| bytes <= 16 * GIB),
+        _ => false,
+    }
+}
+
+fn ram() -> Option<u64> {
+    static RAM: OnceLock<Option<u64>> = OnceLock::new();
+    *RAM.get_or_init(detect_ram)
+}
+
+/// Use installed RAM so hardware-reserved memory does not affect the hint.
+#[cfg(windows)]
+fn detect_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
+    let mut kib = 0;
+    // SAFETY: a writable out parameter for the installed size in KiB.
+    let ok = unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0;
+    (ok && kib > 0).then_some(kib * 1024)
+}
+
+#[cfg(not(windows))]
+fn detect_ram() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let total = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kib: u64 = total.split_whitespace().next()?.parse().ok()?;
+    (kib > 0).then_some(kib * 1024)
+}
+
 /// The card memory the run keeps for the title, from the card's size:
 /// 512 MB up to 6 GB cards, 1,024 MB up to 10 GB, 2,048 MB above (an 8 GB
 /// card measured the same with 1,024 and 2,048). Unknown: 1,024, the
 /// README's setting.
 pub fn card_memory_mb(vram: Option<u64>) -> u32 {
-    const GIB: u64 = 1 << 30;
     match vram {
         Some(b) if b <= 6 * GIB + GIB / 2 => 512,
         Some(b) if b <= 10 * GIB + GIB / 2 => 1024,
@@ -111,7 +143,6 @@ mod tests {
 
     #[test]
     fn card_memory_from_the_card() {
-        const GIB: u64 = 1 << 30;
         assert_eq!(card_memory_mb(Some(6 * GIB)), 512);
         assert_eq!(card_memory_mb(Some(8 * GIB)), 1024);
         assert_eq!(card_memory_mb(Some(12 * GIB)), 2048);

@@ -57,13 +57,17 @@ function Get-LauncherNow {
     return [long][Math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds)
 }
 
-# The hash of the switches the shader cache is keyed on, as the run will have them.
+# Keep old stamps when switches missing from older launchers still have the values
+# those launchers used by default.
 function Get-LauncherTranslationKey {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Environment)
     $text = New-Object System.Text.StringBuilder
-    foreach ($name in Get-LauncherTranslationSwitches) {
+    $switches = (Get-LauncherOptionsDocument)['translation_switches']
+    $defaults = $switches['legacy_defaults']
+    foreach ($name in $switches['names']) {
         $value = ''
         if ($Environment.Contains($name)) { $value = [string]$Environment[$name] }
+        if ($defaults.Contains($name) -and $value -ceq $defaults[$name]) { continue }
         [void]$text.Append("$name=$value`n")
     }
     $sha = [System.Security.Cryptography.SHA256]::Create()

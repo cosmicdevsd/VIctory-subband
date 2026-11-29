@@ -122,5 +122,14 @@
   "option.frame_rate.value.30": "30",
   "option.frame_rate.value.60": "60",
   "option.frame_rate.value.120": "120",
-  "option.frame_rate.value.uncapped": "No cap"
+  "option.frame_rate.value.uncapped": "No cap",
+
+  "group.memory": "Memory",
+  "memory.recommended": "Recommended for this PC",
+  "option.low_vram.label": "Low video memory (6 GB)",
+  "option.low_vram.hint": "Outputs at 720p and reduces video memory use",
+  "option.low_ram.label": "Low RAM (16 GB)",
+  "option.low_ram.hint": "Uses smaller memory windows and caches to save RAM",
+  "option.in_place.label": "Game memory read in place (experimental)",
+  "option.in_place.hint": "Lets the graphics card read game memory directly to save RAM"
 }
