@@ -1524,10 +1524,10 @@ pub(crate) struct HostList {
     rested: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
-    /// The DLSS upscaling this list recorded since it was reset (0: none):
+    /// The upscaling this list recorded since it was reset:
     /// at its submission its depth and motion vectors become what frame
     /// generation tags at the next present (`crate::streamline`).
-    upscale: std::sync::atomic::AtomicU64,
+    upscale: std::sync::Mutex<Option<Result<crate::streamline::FramegenInputs, &'static str>>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -5069,7 +5069,7 @@ impl Host {
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 rested: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
-                upscale: std::sync::atomic::AtomicU64::new(0),
+                upscale: std::sync::Mutex::new(None),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -7189,10 +7189,11 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation; nothing without it).
-        for run in runs {
-            let id = run.upscale.swap(0, Ordering::Relaxed);
-            if id != 0 {
-                crate::streamline::submitted(id);
+        if crate::streamline::framegen_ready() {
+            for run in runs {
+                if let Some(inputs) = run.take_upscale() {
+                    crate::streamline::submitted(inputs);
+                }
             }
         }
         let was_working = working(true);
@@ -7847,10 +7848,14 @@ impl Host {
 }
 
 impl HostList {
-    /// This list recorded DLSS upscaling `id` (frame generation takes its
-    /// depth and motion vectors once the list is submitted).
-    pub(crate) fn mark_upscale(&self, id: u64) {
-        self.upscale.store(id, Ordering::Relaxed);
+    /// Hold the inputs on their list so a discarded list cannot supply the
+    /// next present's depth and motion vectors.
+    pub(crate) fn mark_upscale(&self, inputs: Result<crate::streamline::FramegenInputs, &'static str>) {
+        *self.upscale.lock().unwrap_or_else(|e| e.into_inner()) = Some(inputs);
+    }
+
+    fn take_upscale(&self) -> Option<Result<crate::streamline::FramegenInputs, &'static str>> {
+        self.upscale.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
@@ -7984,7 +7989,9 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // A list reused has not recorded an upscaling yet (frame generation
         // tags only one this recording submitted).
-        self.upscale.store(0, Ordering::Relaxed);
+        if crate::streamline::framegen_ready() {
+            self.take_upscale();
+        }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -11160,7 +11167,7 @@ impl Meter {
         crate::draw::constant_views_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
-        crate::streamline::line(frames, fps);
+        crate::streamline::line(frames);
         crate::queue::behind_line(frames);
         crate::titletime::line(frames);
         card_clock_line(frames, ms);

@@ -1,12 +1,10 @@
 //! `amd_fidelityfx_loader_xbox.dll`: the title's FidelityFX API, five
 //! functions over chains of descriptions, each starting with a type id and
-//! the next one's address. With DLSS on (`VICTORY_DLSS`, Streamline loaded:
-//! `victory_gpu::streamline`), the title's imports of it are bound to the
-//! functions here ([`Interpose`]), which call the title's own DLL for
-//! everything except an upscale dispatch: DLSS records the upscaling at that
-//! place of the title's command list instead, from the same textures into
-//! the same output. Without the switch, or without Streamline, the imports
-//! are bound as before.
+//! the next one's address. When Streamline supports an asked-for DLSS or
+//! frame generation feature, [`Interpose`] binds the title's imports to
+//! these functions. DLSS can replace the upscale dispatch on the title's
+//! command list. Frame generation also observes the inputs of dispatches
+//! that run through the title's DLL.
 //!
 //! On Series S the title picks this path by itself; its own FidelityFX
 //! passes are native AMD code and do not run here, so a dispatch DLSS does
@@ -147,9 +145,8 @@ macro_rules! once {
     }};
 }
 
-/// Binds the title's imports of [`LOADER_DLL`] to the functions here when
-/// DLSS is on, keeping what `inner` binds them to (the title's own DLL) for
-/// them to call; otherwise binds as `inner` does.
+/// Allows Streamline to replace or observe upscales while keeping the
+/// title's own DLL as the provider of the rest of FidelityFX.
 pub struct Interpose<'a> {
     pub inner: &'a dyn ImportResolver,
 }
@@ -157,7 +154,9 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL)
+            || !(streamline::serving() || streamline::observes_upscales())
+        {
             return found;
         }
         match (&found, symbol) {
@@ -189,7 +188,7 @@ fn interpose(name: &str, original: usize) -> Option<usize> {
     tracing::info!(
         name,
         original = format_args!("{original:#x}"),
-        "FidelityFX: the title's import goes through ours (DLSS)"
+        "FidelityFX: the title's import goes through ours (Streamline)"
     );
     Some(ours)
 }
@@ -240,7 +239,9 @@ extern "C" fn ffxCreateContext(
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
     // (On Series S those are the shipping sizes already.)
-    let shipping = shipping_sizes(asked.max_render, asked.max_output);
+    let shipping = streamline::serving()
+        .then(|| shipping_sizes(asked.max_render, asked.max_output))
+        .flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -314,7 +315,10 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: the title's own function, with its arguments.
     let code = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
     // SAFETY: the title passes a description (null is tolerated).
-    if !desc.is_null() && unsafe { (*desc).kind } == QUERY_JITTER_PHASE_COUNT {
+    if streamline::serving()
+        && !desc.is_null()
+        && unsafe { (*desc).kind } == QUERY_JITTER_PHASE_COUNT
+    {
         // SAFETY: a phase count query, by its type.
         return answer_phase_count(
             unsafe { desc.cast::<QueryJitterPhaseCount>().read_unaligned() },
@@ -399,9 +403,15 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
             OK
         }
         Taken::No(why) => {
-            streamline::forwarded();
-            refused(why);
-            own()
+            if streamline::serving() {
+                streamline::forwarded();
+                refused(why);
+            }
+            let code = own();
+            if code == OK {
+                streamline::observe_upscale(&up);
+            }
+            code
         }
     }
 }
