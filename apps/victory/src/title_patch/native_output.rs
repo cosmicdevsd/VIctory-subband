@@ -1,11 +1,13 @@
-//! Series X keeps its 4K SDR mode and UI canvas, but allocates the scene's
-//! output and the final UI targets at the size asked for. A smaller host
-//! composition alone leaves the title's 4K targets and upscaler in place.
-//! This ports the settings patch from DexNom/VIctory via
+//! The DLSS profile selects the title's FidelityFX path. Its smaller
+//! output keeps the Series X 4K SDR mode and UI canvas while allocating
+//! the scene's output and the final UI targets at the size asked for. A
+//! smaller host composition alone leaves the title's 4K targets in place.
+//! The image patches are from DexNom/VIctory via
 //! trustno1-coder/VIctory-NVIDIA (`native_1440p.rs`, GPL-3.0-or-later).
 
 use anyhow::{Context, Result, ensure};
 use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+use victory_hle::streamline::Mode;
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -24,6 +26,19 @@ const SETTINGS_COPY_LEN: usize = 11;
 const SETTINGS_CAVE: u32 = 0x055f_f285;
 const SETTINGS_CAVE_LEN: usize = 59;
 
+/// The Series X selection normally returns renderer 6 (temporal). The
+/// stock Series S check then selects the scaled branch of renderer 7.
+const RENDERER: u32 = 0x007e_9421;
+const STOCK_RENDERER: &str = "f0633abf37df17124108b1e37be64645bd4b2412b0524c2f89334f22bd948464";
+const FFX_SIZING: u32 = 0x028e_f69a;
+const STOCK_FFX_SIZING: &str = "2ae2ac102d12ca003cb218413ef018e4dba68fc2003654a30c1743e13a820ffd";
+const NATIVE_LOAD: u32 = 0x028e_f6a8;
+const STOCK_NATIVE_LOAD: &str = "2579c24601d173b086a8136edf54ffd82720e6bf186f9139274bb09a45ddadf5";
+const SCALED_LOAD: u32 = 0x028e_f6b2;
+const STOCK_SCALED_LOAD: &str = "e218882c95d2e16163a409d55b3451519414eb87c4d6220785dc09852d4e14f4";
+const FFX_SCALE: u32 = 0x0615_d95c;
+const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Output {
     Stock,
@@ -32,7 +47,14 @@ pub(crate) enum Output {
 }
 
 impl Output {
-    pub(crate) fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn select(value: Option<&str>, default_1440p: bool) -> Result<Self> {
+        let Some(text) = value else {
+            return Ok(if default_1440p {
+                Self::P1440
+            } else {
+                Self::Stock
+            });
+        };
         Ok(match text.trim().to_ascii_lowercase().as_str() {
             "stock" => Self::Stock,
             "1080p" => Self::P1080,
@@ -103,27 +125,25 @@ fn ui_pool_size(output: [u32; 2]) -> Result<u32> {
     )?)
 }
 
+pub(crate) fn supports(image: &PreparedImage) -> bool {
+    image.original_hash.to_hex().as_str() == RETAIL_BUILD
+}
+
 /// Every site is checked against the retail image before any is written.
 pub(crate) fn prepare(image: &mut PreparedImage, output: [u32; 2]) -> Result<()> {
     ensure!(
-        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        supports(image),
         "VICTORY_DLSS_OUTPUT needs the Xbox Series retail build {RETAIL_BUILD}"
     );
     let sdr = field::<16>(image, SDR_MODE)?;
-    ensure!(
-        blake3::hash(sdr).to_hex().as_str() == STOCK_SDR_MODE,
-        "unexpected Series X SDR mode"
-    );
+    ensure!(same(sdr, STOCK_SDR_MODE), "unexpected Series X SDR mode");
     let pool = field::<5>(image, UI_POOL)?;
     ensure!(
         *pool == [0xb9, 0, 0, 0, 4],
         "unexpected Series X UI pool size"
     );
     let site = field::<SETTINGS_COPY_LEN>(image, SETTINGS_COPY)?;
-    ensure!(
-        blake3::hash(site).to_hex().as_str() == STOCK_SETTINGS_COPY,
-        "unexpected settings copy"
-    );
+    ensure!(same(site, STOCK_SETTINGS_COPY), "unexpected settings copy");
     let cave = field::<SETTINGS_CAVE_LEN>(image, SETTINGS_CAVE)?;
     ensure!(
         cave.iter().all(|b| *b == 0xcc),
@@ -142,6 +162,85 @@ pub(crate) fn prepare(image: &mut PreparedImage, output: [u32; 2]) -> Result<()>
     Ok(())
 }
 
+/// Selects FidelityFX and pairs its scale with the temporal scene scale,
+/// as the stock renderer does at 2/3. Streamline replaces its dispatches.
+/// From the same forks' `native_1440p::prepare_upscaler`.
+pub(crate) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<()> {
+    ensure!(
+        supports(image),
+        "the DLSS upscaler profile needs the Xbox Series retail build {RETAIL_BUILD}"
+    );
+    let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+    for (rva, matches, name) in [
+        (
+            RENDERER,
+            same(field::<8>(image, RENDERER)?, STOCK_RENDERER),
+            "renderer selection",
+        ),
+        (
+            FFX_SIZING,
+            same(field::<14>(image, FFX_SIZING)?, STOCK_FFX_SIZING),
+            "FidelityFX size selection",
+        ),
+        (
+            NATIVE_LOAD,
+            same(field::<10>(image, NATIVE_LOAD)?, STOCK_NATIVE_LOAD),
+            "FidelityFX native load",
+        ),
+        (
+            SCALED_LOAD,
+            same(field::<8>(image, SCALED_LOAD)?, STOCK_SCALED_LOAD),
+            "FidelityFX scaled load",
+        ),
+        (
+            FFX_SCALE,
+            *field::<4>(image, FFX_SCALE)? == stock_scale,
+            "FidelityFX scale",
+        ),
+        (
+            TEMPORAL_SCALE,
+            *field::<4>(image, TEMPORAL_SCALE)? == stock_scale,
+            "temporal scale",
+        ),
+    ] {
+        ensure!(matches, "unexpected {name} at title+{rva:#x}");
+    }
+
+    *field::<8>(image, RENDERER)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
+    // mov eax, mode; mov [r14+0x90], eax; jmp scaled
+    *field::<14>(image, FFX_SIZING)? = [
+        0xb8,
+        mode.ffx_mode(),
+        0,
+        0,
+        0,
+        0x41,
+        0x89,
+        0x86,
+        0x90,
+        0,
+        0,
+        0,
+        0xeb,
+        0x0a,
+    ];
+    let scale = mode.scale().to_le_bytes();
+    if mode != Mode::Quality {
+        // The unused branch has room for the new literal. Other code can
+        // still use the stock 2/3 constant.
+        let literal = NATIVE_LOAD + 4;
+        *field::<4>(image, literal)? = scale;
+        *field::<4>(image, SCALED_LOAD + 4)? =
+            (literal as i32 - (SCALED_LOAD + 8) as i32).to_le_bytes();
+    }
+    *field::<4>(image, TEMPORAL_SCALE)? = scale;
+    Ok(())
+}
+
+fn same(bytes: &[u8], hash: &str) -> bool {
+    blake3::hash(bytes).to_hex().as_str() == hash
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image
         .info
@@ -158,6 +257,15 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_output_takes_precedence_over_the_profile_default() {
+        assert_eq!(Output::select(None, true).unwrap(), Output::P1440);
+        assert_eq!(Output::select(None, false).unwrap(), Output::Stock);
+        assert_eq!(Output::select(Some("1080p"), true).unwrap(), Output::P1080);
+        assert_eq!(Output::select(Some("stock"), true).unwrap(), Output::Stock);
+        assert!(Output::select(Some("4K"), true).is_err());
+    }
 
     #[test]
     fn native_output_preserves_the_ui_canvas_and_resizes_the_pool() {

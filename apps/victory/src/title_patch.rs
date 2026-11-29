@@ -45,14 +45,11 @@ const SCALE: &str = "41 56 56 57 53 48 83 EC 28 44 89 CB 4C 89 C6 48 89 D7 49 89
 /// [`SCALE`].
 const SCALE_SPAN: usize = 0x68;
 
-/// What DLSS (`VICTORY_DLSS`, `victory_gpu::streamline`) means for the two
-/// patches: it rides the title's FidelityFX path, which DLSS then takes
-/// over. Asked for and loaded: a mode named in the switch sets that path's
-/// render scale unless `VICTORY_FFX_SCALE` names one (quality is the
-/// path's own 2/3, nothing to patch), and `VICTORY_UPSCALER=6` is said to
-/// leave DLSS nothing to take. Asked for and not loaded: the title's own
-/// upscaler is kept (as `VICTORY_UPSCALER=6`) unless a picker is named, so
-/// the run is not black on Series S, whose picker takes FidelityFX.
+/// DLSS requests for the mapped-image patches, used for manual overrides
+/// and builds without the retail profile. A named mode needs renderer 7
+/// and a scale even at Quality, since Series X defaults to 1.0 there.
+/// If DLSS is unavailable, keep the title's own renderer unless the user
+/// chose one, so Series S has a working upscaler too.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct DlssAsk {
     pub asked: bool,
@@ -78,15 +75,27 @@ fn with_dlss(
             Some(_) => (kind, scale, None),
         };
     }
+    let kind = kind.or_else(|| dlss.scale.map(|_| Some(7)));
     let note = (kind == Some(Some(OWN))).then_some(
         "VIctory: VICTORY_UPSCALER=6 keeps the title's own upscaler: DLSS has no FidelityFX upscaling to take and never runs",
     );
-    let mode_scale = dlss.scale.filter(|s| (s - 2.0 / 3.0).abs() > 1e-3);
-    let scale = match scale {
-        None => mode_scale.map(Some),
-        asked => asked,
+    let scale = match (kind, scale) {
+        (Some(Some(7)), None) => dlss.scale.map(Some),
+        _ => scale,
     };
     (kind, scale, note)
+}
+
+fn own_upscaler() -> bool {
+    std::env::var_os("VICTORY_OWN_UPSCALER").is_some_and(|v| v != "0")
+}
+
+/// The resolution levers and manual picker need the mapped-image path,
+/// where the existing overrides can be applied together.
+pub(crate) fn has_upscaler_override() -> bool {
+    own_upscaler()
+        || ["VICTORY_UPSCALER", "VICTORY_FFX_SCALE", "VICTORY_RENDER_SCALE"]
+            .iter().any(|name| std::env::var_os(name).is_some())
 }
 
 /// Applies the patches the environment asks for. Runs before the title's
@@ -98,7 +107,7 @@ pub(crate) fn apply(image: &LoadedImage, dlss: DlssAsk) -> Result<()> {
         "VICTORY_UPSCALER",
         "<kind> (decimal, 7 for FidelityFX)",
         |s| s.parse::<u32>().ok(),
-    );
+    ).or_else(|| (dlss.loaded && dlss.scale.is_some() && own_upscaler()).then_some(Some(6)));
     let scale = requested("VICTORY_FFX_SCALE", "<scale in (0, 1]>", |s| {
         s.parse::<f32>().ok().filter(|s| *s > 0.0 && *s <= 1.0)
     });
@@ -339,13 +348,15 @@ mod tests {
         let off = DlssAsk { asked: false, loaded: false, scale: Some(0.5) };
         assert_eq!(with_dlss(None, None, off), (None, None, None));
         let loaded = DlssAsk { asked: true, loaded: true, scale: Some(0.5) };
-        assert_eq!(with_dlss(None, None, loaded), (None, Some(Some(0.5)), None));
-        assert_eq!(with_dlss(None, Some(Some(0.6)), loaded).1, Some(Some(0.6)));
-        assert!(with_dlss(Some(Some(6)), None, loaded).2.is_some());
+        assert_eq!(with_dlss(None, None, loaded), (Some(Some(7)), Some(Some(0.5)), None));
+        assert_eq!(with_dlss(None, Some(Some(0.6)), loaded), (Some(Some(7)), Some(Some(0.6)), None));
+        let (kind, scale, note) = with_dlss(Some(Some(6)), None, loaded);
+        assert_eq!((kind, scale), (Some(Some(6)), None));
+        assert!(note.is_some());
         let quality = DlssAsk { scale: Some(2.0 / 3.0), ..loaded };
-        assert_eq!(with_dlss(None, None, quality).1, None);
+        assert_eq!(with_dlss(None, None, quality), (Some(Some(7)), Some(Some(2.0 / 3.0)), None));
         let auto = DlssAsk { scale: None, ..loaded };
-        assert_eq!(with_dlss(None, None, auto).1, None);
+        assert_eq!(with_dlss(None, None, auto), (None, None, None));
         let missing = DlssAsk { loaded: false, ..loaded };
         let (kind, scale, note) = with_dlss(None, None, missing);
         assert_eq!((kind, scale), (Some(Some(6)), None));

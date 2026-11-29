@@ -7,6 +7,8 @@
 //! - `VICTORY_DLSS=1` (or `auto`, or a mode: `dlaa`, `quality`, `balanced`,
 //!   `performance`, `ultraperformance`): DLSS Super Resolution in place of
 //!   the title's FidelityFX upscaling.
+//! - `VICTORY_DLSS_OUTPUT=1080p`, `1440p` or `stock`: the Series X title's
+//!   output for DLSS. A named mode defaults to 1440p on the retail profile.
 //! - `VICTORY_STREAMLINE_DIR=<folder>`: where `sl.interposer.dll`, its
 //!   plugins and NGX's DLLs are; else `streamline` beside our executable, else
 //!   our executable's folder ([`plan::candidate_dirs`]).
