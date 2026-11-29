@@ -24,6 +24,7 @@ use anyhow::{Result, bail};
 use victory_loader::{CodeWrite, LoadedImage};
 
 pub(crate) mod frame_timing;
+pub(crate) mod native_output;
 
 /// Locates the picker by its conditional selection between the title's
 /// upscaler and FidelityFX. The call and global addresses may vary.

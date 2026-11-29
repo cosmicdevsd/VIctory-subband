@@ -44,6 +44,7 @@ pub fn run(
     console: Console,
 ) -> Result<()> {
     use std::sync::Arc;
+    use crate::title_patch::native_output::{self, Output};
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
@@ -54,16 +55,34 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
+    // Streamline has to be available before changing the title's output.
+    // Its FidelityFX imports below use the same answer.
+    let streamline = victory_hle::streamline::init();
+    let output = if execute && streamline.dlss {
+        std::env::var("VICTORY_DLSS_OUTPUT").ok().as_deref()
+            .map(Output::parse).transpose()?.unwrap_or(Output::Stock)
+    } else {
+        Output::Stock
+    };
+    let image_dir = if let Some(size @ [width, height]) = output.size() {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "VICTORY_DLSS_OUTPUT needs the Series X profile");
+        native_output::prepare(&mut prepared, size)?;
+        victory_hle::streamline::set_title_output(size);
+        println!("display        {width}x{height} SDR title output (DLSS)");
+        cfg.cache_subdir(&format!("images/dlss-{width}x{height}"))?
+    } else {
+        cfg.cache_subdir("images")?
+    };
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = victory_loader::load(&prepared, &images)?;
+    let image = victory_loader::load(&prepared, &image_dir)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -150,13 +169,7 @@ pub fn run(
         dlls: &dlls,
     };
     let with_dlls = victory_hle::modules::bink::Movies { inner: &with_dlls };
-    // NVIDIA Streamline (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`, `VICTORY_REFLEX`;
-    // off by default): loaded before the imports are bound, so that DLSS
-    // and frame generation can see the title's FidelityFX calls; nothing is loaded
-    // without a switch.
-    #[cfg(windows)]
-    let streamline = victory_hle::streamline::init();
-    #[cfg(windows)]
+    // DLSS and frame generation can see the title's FidelityFX calls.
     let with_dlls = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(

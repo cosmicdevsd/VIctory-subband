@@ -151,6 +151,18 @@ static PLAN: OnceLock<Plan> = OnceLock::new();
 static INIT: OnceLock<Available> = OnceLock::new();
 static FG_ASKED: AtomicBool = AtomicBool::new(false);
 
+static TITLE_OUTPUT: OnceLock<[u32; 2]> = OnceLock::new();
+
+/// The runner has patched the title's native SDR output for DLSS. The
+/// host needs the same size for composition and the legacy UI draw.
+pub fn set_title_output(size: [u32; 2]) {
+    TITLE_OUTPUT.get_or_init(|| size);
+}
+
+pub(crate) fn title_output() -> Option<[u32; 2]> {
+    TITLE_OUTPUT.get().copied()
+}
+
 /// The per-feature functions, once the device is set.
 #[derive(Default)]
 struct Functions {

@@ -10923,7 +10923,7 @@ enum ComposeSize {
     Fixed(u32, u32),
 }
 
-/// `VICTORY_COMPOSE_SIZE`: `largest` (the default), `first`, or
+/// `VICTORY_COMPOSE_SIZE`: `largest`, `first`, or
 /// `WIDTHxHEIGHT`. A Series S title presents the world in a 1920x1080 plane
 /// and the interface in a 3840x2160 one, so by default the swap chain is
 /// 3840x2160: the world is stretched twice over with a bilinear filter, and
@@ -10935,7 +10935,10 @@ fn compose_size_setting() -> ComposeSize {
     static SETTING: OnceLock<ComposeSize> = OnceLock::new();
     *SETTING.get_or_init(|| {
         let Ok(text) = std::env::var("VICTORY_COMPOSE_SIZE") else {
-            return ComposeSize::Largest;
+            return match crate::streamline::title_output() {
+                Some([w, h]) => ComposeSize::Fixed(w, h),
+                None => ComposeSize::Largest,
+            };
         };
         parse_compose_size(&text).unwrap_or_else(|| {
             tracing::warn!(text, "VICTORY_COMPOSE_SIZE wants largest, first or WIDTHxHEIGHT; largest kept");
