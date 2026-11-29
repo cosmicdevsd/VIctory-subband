@@ -130,6 +130,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WATER_TILE_SLOTS",
             // Whether pixel colour outputs are held to the console's HDR range.
             "VICTORY_HDR_CLAMP",
+            // Whether constant LDS accumulator initialisations are hoisted to the entry.
+            "VICTORY_LDS_INIT_HOIST",
         ] {
             mix_switch(&mut bytes, name, |n| std::env::var_os(n));
         }
