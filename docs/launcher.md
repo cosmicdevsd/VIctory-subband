@@ -44,7 +44,7 @@ is shown disabled and never sent.
 | Id | Kind | Default | Values and what they set | On this version |
 |---|---|---|---|---|
 | `profile` | choice | `series-s` | `series-s`, `series-x`: `play.ps1 -Console` | yes |
-| `image` | choice | `native` | `native`: the title's own upscaler (`VICTORY_UPSCALER=6`, from `play.ps1`); `dlss`: `VICTORY_DLSS=quality` (Quality, render scale 2/3), `VICTORY_UPSCALER` unset | yes |
+| `image` | choice | `native` | `native` uses the title's own upscaler (`VICTORY_UPSCALER=6`, from `play.ps1`). `dlss` sets `VICTORY_DLSS=quality` with `VICTORY_UPSCALER` unset (2/3 scene scale, native 1440p output on Series X) | yes |
 | `frame_generation` | toggle | off | `VICTORY_FRAMEGEN=1`; needs `image=dlss` (turning it on sets it; `image=native` turns it off) | no |
 | `reflex` | toggle | off | `VICTORY_REFLEX=on` | no |
 | `ray_tracing` | toggle | off | on: `play.ps1 -RayTracing` (`VICTORY_BVH_BUILDER=1`); off: `VICTORY_RT_MISS=1`, as `play.ps1` does | yes |
@@ -59,6 +59,13 @@ is shown disabled and never sent.
 | `build` | choice | `release` | `release`, `diag`: `play.ps1 -Build` (`target\release` or `target\diag`) | yes |
 | `capture_frames` | toggle | off | `VICTORY_CAPTURE=<settings folder>\captures`; needs `build=diag` (turning it on sets it; `build=release` turns it off) | yes |
 | `detailed_log` | toggle | off | `VICTORY_LOG=debug` (debug lines exist only in the diag build; the default filter is `info`) | yes |
+
+On the Xbox Series retail build, a named DLSS mode selects FidelityFX at the
+mode's render scale when Streamline is available. The Series X profile defaults
+to a 2560x1440 title output. `VICTORY_DLSS_OUTPUT=1080p` selects 1920x1080,
+and `stock` keeps the title's original output. Manual upscaler and render-scale
+overrides keep the original output by default. The output switch still takes
+precedence. `VICTORY_STREAMLINE_DIR` can point to the installed Streamline DLLs.
 
 With every option at its default the run gets the switches `scripts\play.ps1` sets
 with no parameter, plus `VICTORY_PANEL=1` (the performance panel, on unless it is turned

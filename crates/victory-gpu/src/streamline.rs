@@ -7,6 +7,8 @@
 //! - `VICTORY_DLSS=1` (or `auto`, or a mode: `dlaa`, `quality`, `balanced`,
 //!   `performance`, `ultraperformance`): DLSS Super Resolution in place of
 //!   the title's FidelityFX upscaling.
+//! - `VICTORY_DLSS_OUTPUT=1080p`, `1440p` or `stock`: the Series X title's
+//!   output for DLSS. A named mode defaults to 1440p on the retail profile.
 //! - `VICTORY_STREAMLINE_DIR=<folder>`: where `sl.interposer.dll`, its
 //!   plugins and NGX's DLLs are; else `streamline` beside our executable, else
 //!   our executable's folder ([`plan::candidate_dirs`]).
@@ -150,6 +152,18 @@ static PLAN: OnceLock<Plan> = OnceLock::new();
 /// [`init`]'s answer, made once.
 static INIT: OnceLock<Available> = OnceLock::new();
 static FG_ASKED: AtomicBool = AtomicBool::new(false);
+
+static TITLE_OUTPUT: OnceLock<[u32; 2]> = OnceLock::new();
+
+/// The runner has patched the title's native SDR output for DLSS. The
+/// host needs the same size for composition and the legacy UI draw.
+pub fn set_title_output(size: [u32; 2]) {
+    TITLE_OUTPUT.get_or_init(|| size);
+}
+
+pub(crate) fn title_output() -> Option<[u32; 2]> {
+    TITLE_OUTPUT.get().copied()
+}
 
 /// The per-feature functions, once the device is set.
 #[derive(Default)]

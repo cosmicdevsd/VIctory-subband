@@ -52,6 +52,17 @@ impl Mode {
         }
     }
 
+    /// The title's FidelityFX quality mode for this render scale.
+    pub fn ffx_mode(self) -> u8 {
+        match self {
+            Mode::Dlaa => 0,
+            Mode::Quality => 1,
+            Mode::Balanced => 2,
+            Mode::Performance => 3,
+            Mode::UltraPerformance => 4,
+        }
+    }
+
     /// The `sl::DLSSMode` of the same ratio.
     pub fn sl_mode(self) -> u32 {
         match self {
@@ -65,9 +76,9 @@ impl Mode {
 }
 
 /// `VICTORY_DLSS`: off (unset or `0`), the mode the sizes call for (`1`,
-/// `auto`), or a mode by name. A named mode also sets the title's render
-/// scale on its FidelityFX path to that mode's (unless `VICTORY_FFX_SCALE`
-/// says another), in the app.
+/// `auto`), or a mode by name. A named mode also selects the title's
+/// FidelityFX path at that mode's scale, with a 1440p output on Series X,
+/// unless the app's upscaler or output overrides are used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dlss {
     Off,

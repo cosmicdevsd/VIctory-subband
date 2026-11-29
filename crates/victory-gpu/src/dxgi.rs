@@ -231,10 +231,15 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// if set (as a console reports the television it is plugged into: a
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
-/// once a title is seen to render for the mode it is given.
+/// once a title is seen to render for the mode it is given. The native DLSS
+/// output patch keeps the 4K SDR mode for the title's legacy UI canvas.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
+        if crate::streamline::title_output().is_some() {
+            tracing::info!(width = 3840, height = 2160, "display mode reported to the title (native DLSS output)");
+            return (3840, 2160);
+        }
         let asked = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| {
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
