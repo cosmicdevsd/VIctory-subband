@@ -866,6 +866,33 @@ pub fn finished(block: *mut AsyncBlock, identity: *const c_void, hr: HRESULT) ->
     )
 }
 
+/// Runs work with no result data once the block has been accepted. Begin
+/// runs inline, so the work can borrow the caller's data.
+pub(super) fn finished_after_begin<F: FnOnce() -> HRESULT>(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: F,
+) -> HRESULT {
+    extern "system" fn provider<F: FnOnce() -> HRESULT>(
+        op: u32,
+        data: *const ProviderData,
+    ) -> HRESULT {
+        if op == OP_BEGIN {
+            // SAFETY: XAsyncBegin calls this once, while the work slot is
+            // still on the caller's stack. Other operations never touch it.
+            let data = unsafe { &*data };
+            let work = unsafe { &mut *data.context.cast::<Option<F>>() };
+            let hr = work.take().expect("one Begin per call")();
+            XAsyncComplete(data.block, hr, 0);
+        }
+        S_OK
+    }
+
+    let mut work = Some(work);
+    let context = (&raw mut work).cast();
+    XAsyncBegin(block, context, identity, std::ptr::null(), Some(provider::<F>))
+}
+
 /// Like [`finished`], with the bytes `XAsyncGetResult` hands out for
 /// `identity` (an error has none).
 pub fn finished_with(
@@ -1754,6 +1781,33 @@ mod tests {
         );
         assert_eq!((byte, used), (0x5a, 1));
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn work_runs_only_after_begin_accepts_the_block() {
+        let mut block = AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let identity = 0x79 as *const c_void;
+        assert_eq!(finished_with(&mut block, identity, Ok(vec![1])), S_OK);
+
+        let change = || panic!("a rejected block must leave the save alone");
+        assert_eq!(finished_after_begin(&mut block, identity, change), E_INVALIDARG);
+        assert_eq!(finished_after_begin(std::ptr::null_mut(), identity, change), E_INVALIDARG);
+
+        let mut byte = 0u8;
+        assert_eq!(result(&mut block, identity, &mut byte), S_OK);
+        assert_eq!(byte, 1);
+        let mut ran = false;
+        assert_eq!(finished_after_begin(&mut block, identity, || {
+            ran = true;
+            E_ABORT
+        }), S_OK);
+        assert!(ran);
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
     }
 
     #[test]
