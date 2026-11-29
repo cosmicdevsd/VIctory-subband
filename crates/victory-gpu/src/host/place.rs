@@ -92,6 +92,7 @@ impl Placed {
         if !free {
             return None;
         }
+        let _ring_write = crate::ring_writes::before_copy("placed buffer copy", self.dst, bytes.as_ptr(), self.len);
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
