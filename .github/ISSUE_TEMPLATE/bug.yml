@@ -1,0 +1,95 @@
+# Bug report. Each label is English; the description under it is a short
+# Portuguese line, which GitHub shows directly beneath the label. Logs are
+# required here. An issue opened without them (a blank issue, for example)
+# is reminded by .github/workflows/issue-logs.yml.
+name: Bug report
+description: Something went wrong running the game.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. The line under each label is a short hint in Portuguese.
+        Obrigado pelo relato. A linha sob cada campo é um resumo em português.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: O que aconteceu.
+      placeholder: The game closed on the loading screen.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: O que era esperado.
+      placeholder: It should have reached the menu.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: Os passos para reproduzir.
+      placeholder: |
+        1. Open the launcher
+        2. Press Play
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and its memory
+      description: A placa de vídeo e a memória dela.
+      placeholder: RTX 4070, 12 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows 10 or 11
+      description: Windows 10 ou 11.
+      options:
+        - Windows 10
+        - Windows 11
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: PC RAM
+      description: A memória RAM do PC.
+      placeholder: 32 GB
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Launcher and engine versions
+      description: As versões do launcher e do motor (os títulos das duas janelas mostram).
+      placeholder: Both window titles, launcher and game
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile (Series S or X)
+      description: Series S ou Series X.
+      options:
+        - Series S
+        - Series X
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Os logs do launcher e, depois de um crash, os arquivos de crash.
+
+        Launcher logs in `%APPDATA%\VI-BR-PORT\logs\`: `open.log`, `shaders.log`, `warm.log` (or the launcher's Logs panel and its Copy button).
+        After a crash, also `%LOCALAPPDATA%\victory\data\7952987A\crashes.log` and the newest `*.crash.log` in that folder's `temp\`.
+        Paste the text or drag the files here.
+      placeholder: Paste the logs, or drag the files onto this field.
+    validations:
+      required: true
