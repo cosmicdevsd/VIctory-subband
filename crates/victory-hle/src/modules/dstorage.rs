@@ -1697,6 +1697,9 @@ fn into_destination(
         // pages the title made read-only (no guard of ours) are opened for
         // the write and closed again (a fault here, run of 25/11).
         let closed = open_read_only(request.destination as usize, len);
+        let _ring = victory_gpu::ring_write_look("DirectStorage into a title address", || {
+            vec![(request.destination as usize, len)]
+        });
         let filled = fill(out).map(drop);
         close_again(&closed);
         drop(writing);
@@ -1742,6 +1745,11 @@ fn into_pages(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Through views of ours, by page number: the title's addresses that
+    // show those pages now are looked at (`VICTORY_RING_WRITE_TRACE`).
+    let _ring = victory_gpu::ring_write_look("DirectStorage into physical pages", || {
+        super::xmem::shown_at(pages, offset, len)
+    });
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {

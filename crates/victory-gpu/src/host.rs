@@ -4868,7 +4868,9 @@ fn read_backs(list: &HostList) {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                    let (from, to) = (from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch));
+                    let _ring_write = crate::ring_writes::before_copy("texture-to-buffer read-back", to as usize, from, *row);
+                    std::ptr::copy_nonoverlapping(from, to, *row);
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
@@ -9108,6 +9110,7 @@ impl HostList {
                     if crate::descriptor::in_shader_heap(dst, len) {
                         crate::port_journal::prep_wrote();
                     }
+                    let _ring_write = crate::ring_writes::before_copy("CPU buffer copy", dst, src as *const u8, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);

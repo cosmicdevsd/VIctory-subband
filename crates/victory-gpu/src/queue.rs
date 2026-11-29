@@ -882,6 +882,10 @@ impl Written {
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
+        #[cfg(windows)]
+        let _ring_write = crate::ring_writes::before_copy(
+            "bottom-of-pipe value", at as usize, value.to_le_bytes().as_ptr(), if bytes == 4 { 4 } else { 8 },
+        );
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -1303,6 +1307,10 @@ extern "system" fn copy_page_mappings(
     if !in_order() {
         crate::host::land_before_remap(&gathered);
     }
+    #[cfg(windows)]
+    let _ring = crate::ring_writes::look("a page-mapping copy", || {
+        gathered.iter().map(|&(to, _, len)| (to as usize, len as usize)).collect()
+    });
     match crate::resource::many_page_mapper() {
         Some(many) => ok &= many(&gathered),
         None => ok &= gathered.iter().fold(true, |ok, &(to, from, len)| map(to, from, len) && ok),
