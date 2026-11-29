@@ -42,7 +42,7 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+    SPARES.store(spares(memory, crate::host::keep_freed(), fullest()), Ordering::Relaxed);
     if trim() {
         let now = now();
         lock(&TEXTURES).rested(now);
@@ -64,9 +64,14 @@ fn trim() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_TRIM").is_some_and(|v| v == "1"))
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares(memory: Option<[u64; 4]>, keep: bool, by_card: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        // Empty blocks are card memory no texture uses: with `by_card` an
+        // eighth of the budget at most (6 GB card, ~4.3 GB budget: 8 blocks,
+        // not 64).
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
+            if by_card { SPARE_KEPT.min((budget / BLOCK / 8) as usize).max(SPARE) } else { SPARE_KEPT }
+        }
         _ => SPARE,
     }
 }
@@ -1009,10 +1014,18 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        const GB: u64 = 1 << 30;
+        for by_card in [false, true] {
+            assert_eq!(spares(Some([100 * GB, 84 * GB, 0, 0]), true, by_card), SPARE_KEPT);
+            assert_eq!(spares(Some([100 * GB, 85 * GB, 0, 0]), true, by_card), SPARE);
+            assert_eq!(spares(Some([100 * GB, 10 * GB, 0, 0]), false, by_card), SPARE);
+            assert_eq!(spares(None, true, by_card), SPARE);
+        }
+        // With `VICTORY_POOL_FULLEST` a small card keeps an eighth of its
+        // budget in empty blocks; without, as many as a large one.
+        assert_eq!(spares(Some([4 * GB, GB, 0, 0]), true, true), 8);
+        assert_eq!(spares(Some([GB / 4, 0, 0, 0]), true, true), SPARE);
+        assert_eq!(spares(Some([4 * GB, GB, 0, 0]), true, false), SPARE_KEPT);
     }
 
     #[test]
