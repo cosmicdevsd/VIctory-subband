@@ -1429,6 +1429,13 @@ fn image_query_extent_zero_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_IMAGE_QUERY_EXTENT_ZERO").is_some_and(|v| v == "1"))
 }
 
+/// Whether a backward permute gathers only inside the calling lane's
+/// 32-lane half, as specified by RDNA2.
+fn bpermute_halves_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BPERMUTE_HALVES").is_some_and(|v| v == "1"))
+}
+
 /// Where a program's constant table starts in its code: where its instructions end,
 /// unless a load at a fixed offset reads below that (then at `lowest`, the lowest offset
 /// any load or descriptor names). The program's constants follow its instructions, and a
@@ -1844,8 +1851,8 @@ impl<'a> Lower<'a> {
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31). Not when it crosses halves (`v_mbcnt`,
-            // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
-            // masks), nor when LDS may be shared within the console wave without barriers (a
+            // `v_readlane`, `v_writelane`, `ds_permute`, the legacy `ds_bpermute` form, masks as
+            // numbers or lane-constant masks), nor when LDS may be shared without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64 && host_max_wave() == 32 && paired.is_none() && (console_lanes || one_wave && s.lds_dwords > 0) {
                 let crosses = insts().any(|i| {
@@ -1853,7 +1860,7 @@ impl<'a> Lower<'a> {
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
+                        || n.starts_with("ds_bpermute") && !bpermute_halves_on()
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1922,8 +1929,8 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
-                            "ds_(b)permute"
+                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") && !bpermute_halves_on() {
+                            n
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
                         } else {
@@ -5751,7 +5758,8 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
+            let halves = bpermute_halves_on();
+            if !halves && self.exchange.as_ref().is_some_and(|e| !e.1) {
                 // a console wave of 64 run as two host waves: the lane named
                 // may be in the other one
                 return Err("a lane permute across two host waves");
@@ -5762,16 +5770,29 @@ impl<'a> Lower<'a> {
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
             let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
-            let x = match guard {
-                Some(g) => {
+            let r = if halves {
+                let k31 = self.s.m.i32(31);
+                let bit = self.s.m.bin(c, Bin::And, src, k31);
+                let lane = self.lane_index();
+                let source = if self.s.wave_size == Some(64) {
+                    let k32 = self.s.m.i32(32);
+                    let half = self.s.m.bin(c, Bin::And, lane, k32);
+                    self.s.m.bin(c, Bin::Or, half, bit)
+                } else {
+                    bit
+                };
+                self.read_active_lane(x, source, lane, guard)
+            } else {
+                let last = self.s.m.i32(self.wave() - 1);
+                let src = self.s.m.bin(c, Bin::And, src, last);
+                let x = if let Some(g) = guard {
                     let z = self.s.m.i32(0);
                     self.s.m.select(c, g, x, z)
-                }
-                None => x,
+                } else {
+                    x
+                };
+                self.read_lane(x, src)
             };
-            let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a permute result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
