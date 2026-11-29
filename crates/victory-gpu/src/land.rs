@@ -685,7 +685,8 @@ unsafe fn piece_at(
         reading = reading_waited();
     }
     let beside = if reading.is_some() || beside && anytime == 1 { crate::inplace::beside(title, end) } else { None };
-    if beside.is_some() && reading.is_none() {
+    let unlocked = beside.is_some() && reading.is_none();
+    if unlocked {
         count(stat::UNLOCKED, 1);
     }
     count(stat::PIECES, 1);
@@ -714,6 +715,24 @@ unsafe fn piece_at(
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);
+    let path = match (take, unlocked) {
+        (true, true) => "land-card through an unlocked view",
+        (false, true) => "land-back through an unlocked view",
+        (true, false) => "land-card",
+        (false, false) => "land-back",
+    };
+    let _ring_write = crate::ring_writes::before(path, title, end, |at, bytes| {
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            let at = at + i;
+            if parts.iter().any(|&(from, to)| (from..to).contains(&at)) {
+                // SAFETY: just the bytes the caller passes to the merge.
+                let (new, old) = unsafe { (now.add(at).read_volatile(), held.add(at).read()) };
+                if new != old {
+                    *byte = new;
+                }
+            }
+        }
+    });
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
