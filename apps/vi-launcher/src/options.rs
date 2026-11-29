@@ -314,8 +314,21 @@ mod tests {
     fn base_matches_play_ps1() {
         let play = include_str!("../../../scripts/play.ps1");
         let mut found = BTreeMap::new();
-        // Every `VICTORY_NAME = 'value'` outside comments.
-        for line in play.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        // Every `VICTORY_NAME = 'value'` outside comments and outside the
+        // blocks of play.ps1's profiles this launcher does not offer (-LowVram,
+        // -LowRam, -InPlace: a run without them is the base).
+        let mut in_profile = false;
+        let lines = play.lines().filter(|l| {
+            let t = l.trim();
+            if ["if ($LowVram) {", "if ($LowRam) {", "if ($InPlace) {"].contains(&t) {
+                in_profile = true;
+            } else if in_profile && t == "}" {
+                in_profile = false;
+                return false;
+            }
+            !in_profile
+        });
+        for line in lines.filter(|l| !l.trim_start().starts_with('#')) {
             let mut rest = line;
             while let Some(at) = rest.find("VICTORY_") {
                 rest = &rest[at..];
