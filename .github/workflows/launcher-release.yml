@@ -22,9 +22,12 @@ run-name: "${{ github.event_name == 'push' && 'Release: launcher (automatic)' ||
 #
 # A dev channel run puts dev- before every name and tag and makes pre-releases.
 # With publish off the bundles are only kept as artifacts to look at.
-# With publish on the release(s) are made; a stable launcher release also puts
-# latest.json on GitHub Pages, where the launchers look first. An engine release
-# is never marked latest, so the launchers' fallback (the latest release) stays
+# With publish on the release(s) are made. A stable launcher release puts
+# latest.json on GitHub Pages, where the launchers look first. A stable engine
+# release also puts engine.json there (version, day, notes, and the windows-x64
+# zip's address, size and SHA-256), and a dev engine release puts engine-dev.json,
+# in the same deploy, leaving the other manifests in place. An engine release is
+# never marked latest, so the launchers' fallback (the latest release) stays
 # on a launcher release.
 on:
   push:
@@ -45,7 +48,7 @@ on:
         options: [launcher, engine, both]
         default: launcher
       channel:
-        description: "stable: plain names and tags, Pages updated. dev: names and tags start with dev-, pre-releases, Pages untouched"
+        description: "stable: plain names and tags; Pages gets latest.json (launcher) and engine.json (engine). dev: dev- names, pre-releases; an engine release writes engine-dev.json"
         required: true
         type: choice
         options: [stable, dev]
@@ -55,7 +58,7 @@ on:
         required: true
         type: string
       publish:
-        description: "Make the release(s) and, for a stable launcher, update GitHub Pages (off: only build, the bundles kept as artifacts)"
+        description: "Make the release(s) and update GitHub Pages (latest.json, engine.json or engine-dev.json). Off: only build, the bundles kept as artifacts"
         required: true
         type: boolean
         default: true
@@ -249,6 +252,9 @@ jobs:
       TAG: ${{ needs.plan.outputs.tag }}
       LAUNCHER: ${{ needs.plan.outputs.launcher }}
       ENGINE: ${{ needs.plan.outputs.engine }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      ENGINE_TAG: ${{ needs.plan.outputs.engine_tag }}
+      DAY: ${{ needs.plan.outputs.date }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -280,6 +286,17 @@ jobs:
             cp bundles/${PREFIX}VI-BR-PORT-*.zip launcher/
           fi
           if [ "$ENGINE" = true ]; then
+            # The engine's own manifest, beside the launcher's latest.json on Pages.
+            # A dev release writes engine-dev.json so it never replaces engine.json.
+            zipfile="bundles/${PREFIX}VIctory-$VERSION-windows-x64.zip"
+            [ -f "$zipfile" ] || { echo "missing $zipfile"; exit 1; }
+            manifest=engine.json
+            [ "$CHANNEL" = dev ] && manifest=engine-dev.json
+            base="https://github.com/$REPO/releases/download/$ENGINE_TAG"
+            printf '{"format":1,"version":"%s","published":"%s","notes_url":"https://github.com/%s/releases/tag/%s","assets":{"windows-x64":{"url":"%s/%s","sha256":"%s","size":%s}}}\n' \
+              "$VERSION" "$DAY" "$REPO" "$ENGINE_TAG" "$base" "$(basename "$zipfile")" \
+              "$(sha256sum "$zipfile" | cut -d' ' -f1)" "$(stat -c %s "$zipfile")" > "engine/$manifest"
+            python3 -m json.tool "engine/$manifest"
             (cd bundles && sha256sum ${PREFIX}VIctory-*.zip) > engine/SHA256SUMS
             cp bundles/${PREFIX}VIctory-*.zip engine/
           fi
@@ -330,14 +347,16 @@ jobs:
           if [ "$ENGINE" = true ]; then
             gh release create "$ENGINE_TAG" --repo "$REPO" --target "${{ github.sha }}" --latest=false \
               --title "VIctory engine ${PREFIX}$VERSION ($DAY)" --notes-file notes.md --generate-notes "${pre[@]}" \
-              out/engine/*.zip out/engine/SHA256SUMS
+              out/engine/*.zip out/engine/*.json out/engine/SHA256SUMS
           fi
 
-  # Pages tells the launchers about a stable launcher release.
+  # Pages tells the launchers about a stable launcher release, and about the engine.
+  # A deploy replaces the whole site, so the manifests this run does not publish
+  # are copied from the site first and this run's files are written over them.
   pages:
-    name: "Pages: the launcher's latest.json"
+    name: "Pages: latest.json and the engine manifest"
     needs: [plan, publish]
-    if: ${{ needs.plan.outputs.publish == 'true' && needs.plan.outputs.launcher == 'true' && needs.plan.outputs.channel == 'stable' && !cancelled() && needs.publish.result == 'success' }}
+    if: ${{ needs.plan.outputs.publish == 'true' && !cancelled() && needs.publish.result == 'success' && (needs.plan.outputs.engine == 'true' || (needs.plan.outputs.launcher == 'true' && needs.plan.outputs.channel == 'stable')) }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -345,12 +364,36 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
+    env:
+      LAUNCHER: ${{ needs.plan.outputs.launcher }}
+      ENGINE: ${{ needs.plan.outputs.engine }}
+      CHANNEL: ${{ needs.plan.outputs.channel }}
+      REPO: ${{ github.repository }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: release-files
           path: files
-      - run: mkdir -p site && cp files/launcher/latest.json site/
+      - name: Keep the manifests this run does not replace
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          owner="${REPO%%/*}"
+          name="${REPO#*/}"
+          base="https://${owner}.github.io/${name}"
+          for f in latest.json engine.json engine-dev.json; do
+            curl -fsSL "$base/$f" -o "site/$f" || rm -f "site/$f"
+          done
+          if [ "$LAUNCHER" = true ] && [ "$CHANNEL" = stable ]; then
+            cp files/launcher/latest.json site/latest.json
+          fi
+          if [ "$ENGINE" = true ] && [ "$CHANNEL" = stable ]; then
+            cp files/engine/engine.json site/engine.json
+          fi
+          if [ "$ENGINE" = true ] && [ "$CHANNEL" = dev ]; then
+            cp files/engine/engine-dev.json site/engine-dev.json
+          fi
+          find site -type f | grep -q .
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
