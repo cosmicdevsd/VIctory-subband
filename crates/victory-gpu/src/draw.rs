@@ -2577,7 +2577,7 @@ impl State {
         // demand), or whose host copy for one with more levels, changed since
         // the last pass are made again from it; those whose new view's upload
         // has run are made from that.
-        host.texture_views_remade();
+        host.texture_views_remade(heap);
         host.texture_slots_flip();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
@@ -2873,8 +2873,15 @@ impl State {
                 past_the_line += 1;
             }
             if !room && !bake_room {
-                let has_its_texture = reupload_when_full()
+                let mut has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                if !has_its_texture && !baking && !source && partly.is_none() && crate::resource::shrink_far()
+                    && let View::Placed(false, desc, view) = &held
+                    && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle))
+                {
+                    let address = u64::from(view[10]) | u64::from(view[11]) << 32;
+                    has_its_texture = crate::resource::reuse_placed_levels(address, desc, crate::resource::first_mip(view));
+                }
                 // And not a texture the bake draw ahead samples
                 // (`VICTORY_BAKE_ADMIT=1`): made past the line, a few small
                 // ones up to a cap (`crate::bake::PastLine`).

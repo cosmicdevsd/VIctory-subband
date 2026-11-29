@@ -2238,7 +2238,7 @@ impl HostHeap {
     /// gives nothing is a whole texture staged and copied for nothing.
     const WAITING_A_PASS: usize = 128;
 
-    pub(crate) fn texture_views_remade(&self) -> usize {
+    pub(crate) fn texture_views_remade(&self, heap: &super::Heap) -> usize {
         if self.sampler {
             return 0;
         }
@@ -2264,11 +2264,17 @@ impl HostHeap {
             starts.iter().flat_map(|&start| placed.slots_at(start)).collect()
         };
         let mut remade = 0;
+        let shrink = crate::resource::shrink_far();
         for slot in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
             };
+            // A changed slot has its own flip due after upload. Its old
+            // view could ask for the very levels the new copy left out.
+            if shrink && heap.handle(slot).is_none_or(|handle| record_key(handle) != key) {
+                continue;
+            }
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
@@ -3466,6 +3472,19 @@ impl HostHeap {
             // let go of the host copies they held.
             // (When this slot's lock is let go: a lock at a time.)
             let stale = self.note_buffer(index, Some(&view), for_draw);
+            // A coarser rewrite of a live indexed view can use the old
+            // slot while the texture queue decides whether to shrink its
+            // copy. Making it here would bypass the queue's room check.
+            if !for_draw && crate::resource::shrink_far()
+                && !self.tabled_lately(index, crate::frame::current())
+                && let Some(old) = view_at(shown as u32, (shown >> 32) as u32)
+                && coarser_placed_view(&old, &view)
+                && self.kept_in(index).is_some()
+            {
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture is first used (`super::make_waiting`), or
@@ -5064,6 +5083,13 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether this rewrite keeps the same texture but no longer shows its
+/// largest levels. The old slot can stay visible until the queue serves it.
+fn coarser_placed_view(old: &View, new: &View) -> bool {
+    matches!((old, new), (View::Placed(false, _, before), View::Placed(false, _, after))
+        if crate::resource::first_mip(after) > crate::resource::first_mip(before) && same_placed_texture(old, new))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

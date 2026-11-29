@@ -1528,6 +1528,27 @@ pub(crate) fn want_level(this: This, first: u32) {
     }
 }
 
+/// Whether a rewritten placed view can trade an existing copy for a
+/// smaller one while the queue has no room (`VICTORY_SHRINK_FAR=1`).
+#[cfg(windows)]
+pub(crate) fn shrink_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHRINK_FAR").is_some_and(|v| v == "1")) && held_only()
+}
+
+/// Reuse the copy of a placed texture shown from another level if this
+/// view fits it. When the last view of the finer levels has gone, try a
+/// smaller copy first. A failed allocation leaves the old copy usable.
+#[cfg(windows)]
+pub(crate) fn reuse_placed_levels(address: u64, desc: &[u32; 14], first: u32) -> bool {
+    let Some(this) = texture_at_made(address, desc) else { return false };
+    hosted_at(this, true, Some(first)).is_some()
+}
+
+/// Successful reductions and bytes saved by their smaller copies.
+#[cfg(windows)]
+pub(crate) static SHRUNK: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Counts for the memory line: host copies of textures the title fills
 /// alive and their bytes; such copies let go as idle since the start and
 /// their bytes; made again after that and their bytes; and host copies made
@@ -1738,13 +1759,37 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
+    hosted_at(this, make, None)
+}
+
+#[cfg(windows)]
+fn hosted_at(this: This, make: bool, reuse_first: Option<u32>) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-    if made.is_none() {
+    let smaller = if let Some(first) = reuse_first {
+        let (old, _) = made.as_ref()?;
+        let need = base_level(&r.desc, first);
+        if !old.filled || old.base > need.max(old.base.min(dropped_level(&r.desc))) {
+            return None;
+        }
+        let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(0).min(first);
+        // This upload starts at this view's first level. Wait for the view
+        // of the largest retained mip to make and fill the new copy whole.
+        (need > old.base
+            && base_level(&r.desc, viewed) == need
+            && texture_layout(&r.desc).is_some_and(|t| read_from(&t.planes[0].layout, first) == need)
+            && !old.grown.load(Relaxed)
+            && !is_aliased(this)
+            && !crate::texture::host_wrote(this as usize))
+            .then_some(need)
+    } else {
+        None
+    };
+    if made.is_none() || smaller.is_some() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
@@ -1796,8 +1841,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
-        let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        let mut base = smaller.unwrap_or(0);
+        if smaller.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1822,6 +1867,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         asking.made(texture.is_some());
         let Some(texture) = texture else {
+            if smaller.is_some() {
+                return made.clone();
+            }
             // (Not one that only waits for a place in a block,
             // `crate::pool::waiting`: it is asked for again.)
             if !crate::pool::waits() {
@@ -1848,7 +1896,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         };
         host.base = base;
         host.dropped = dropped;
-        host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
+        host.grown.store(r.host.grown.swap(false, Relaxed) || smaller.is_some(), Relaxed);
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
             HELD[1].fetch_add(host.bytes, Relaxed);
@@ -1864,6 +1912,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        if smaller.is_some() && let Some(old) = made.take() {
+            // Only replace a usable copy after making its successor. The
+            // slots keep the old copy until the successor's upload runs.
+            crate::texture::unstage(this);
+            r.host.wanted.store(reuse_first.unwrap_or(base), Relaxed);
+            SHRUNK[0].fetch_add(1, Relaxed);
+            SHRUNK[1].fetch_add(old.0.bytes.saturating_sub(host.bytes), Relaxed);
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
