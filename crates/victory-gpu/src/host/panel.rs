@@ -521,24 +521,40 @@ mod tests {
 
     #[test]
     fn a_box_is_painted() {
-        let lines = vec!["I".to_owned(), " i".to_owned()];
+        let lines = vec![("I".to_owned(), Tint::White), (" i".to_owned(), Tint::Green)];
+        let format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        let black = colour(format, None).unwrap();
+        let white = colour(format, Some(Tint::White)).unwrap();
+        let green = colour(format, Some(Tint::Green)).unwrap();
         for scale in [1, 2, 4] {
             let (width, height) = size(scale);
             let pitch = (width * 4).next_multiple_of(256) as usize;
-            let colours = colours(DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
-            let picture = painted(&lines, scale, colours, pitch);
+            let picture = painted(&lines, scale, format, pitch);
             assert_eq!(picture.len(), pitch * height as usize);
             let at = |x: u32, y: u32| &picture[y as usize * pitch + x as usize * 4..][..4];
             // The rim is black, the first letter's top row lit in its middle.
-            assert_eq!(at(0, 0), colours[0]);
-            assert_eq!(at((RIM + 2) * scale, RIM * scale), colours[1]);
-            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), colours[1]);
-            assert_eq!(at(RIM * scale, RIM * scale), colours[0]);
-            // Small letters are shown as capitals, a line and a cell on.
-            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), colours[1]);
+            assert_eq!(at(0, 0), &black[..]);
+            assert_eq!(at((RIM + 2) * scale, RIM * scale), &white[..]);
+            assert_eq!(at((RIM + 2) * scale + scale - 1, RIM * scale + scale - 1), &white[..]);
+            assert_eq!(at(RIM * scale, RIM * scale), &black[..]);
+            // Small letters are shown as capitals, a line and a cell on, in that line's colour.
+            assert_eq!(at((RIM + CELL.0 + 2) * scale, (RIM + CELL.1) * scale), &green[..]);
             // Nothing past a line's end.
-            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), colours[0]);
+            assert_eq!(at((RIM + CELL.0 * 2 + 2) * scale, (RIM + CELL.1) * scale), &black[..]);
         }
+    }
+
+    #[test]
+    fn the_frame_rate_and_the_draws_are_tinted_by_how_they_fare() {
+        assert_eq!(Tint::of_fps(30.0), Tint::Green);
+        assert_eq!(Tint::of_fps(24.0), Tint::Yellow);
+        assert_eq!(Tint::of_fps(12.0), Tint::Red);
+        assert_eq!(Tint::of_draws(1200.0), Tint::Green);
+        assert_eq!(Tint::of_draws(4500.0), Tint::Yellow);
+        assert_eq!(Tint::of_draws(8200.0), Tint::Red);
+        // Blue and red swap places between the two byte orders.
+        assert_eq!(colour(DXGI_FORMAT_R8G8B8A8_UNORM, Some(Tint::Red)).unwrap(), vec![0xFF, 0, 0, 0xFF]);
+        assert_eq!(colour(DXGI_FORMAT_B8G8R8A8_UNORM, Some(Tint::Red)).unwrap(), vec![0, 0, 0xFF, 0xFF]);
     }
 
     #[test]
