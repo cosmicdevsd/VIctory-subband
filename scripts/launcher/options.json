@@ -65,7 +65,16 @@
       "default": "series-s",
       "values": [
         { "value": "series-s", "effect": { "play": { "Console": "series-s" } } },
-        { "value": "series-x", "effect": { "play": { "Console": "series-x" } } }
+        { "value": "series-x", "effect": { "play": { "Console": "series-x" }, "env": {
+          "VICTORY_AMBIENT": "0.8", "VICTORY_AMBIENT_OUTSIDE": "", "VICTORY_AMBIENT_KEY": "", "VICTORY_AMBIENT_DAY": "",
+          "VICTORY_AMBIENT_CONTRAST": "", "VICTORY_AMBIENT_AIR": "", "VICTORY_AMBIENT_AIR_SOFT": "", "VICTORY_AMBIENT_CUT": "",
+          "VICTORY_AMBIENT_EDGE": "",
+          "VICTORY_WAVE_WIDE_FALLBACK": "1", "VICTORY_SCALAR_MIN_MAX_SCC": "1", "VICTORY_QUAD_BROADCAST_GUARD": "1",
+          "VICTORY_IMAGE_QUERY_EXTENT_ZERO": "1", "VICTORY_SWIZZLE_INACTIVE_ZERO": "1", "VICTORY_BPERMUTE_HALVES": "1",
+          "VICTORY_CODE_TABLE_TRIM": "1", "VICTORY_WAVE_GROUP_COUNTER": "1", "VICTORY_TEXTURE_XOR": "1",
+          "VICTORY_POOL_SMALL": "1", "VICTORY_SHRINK_FAR": "1", "VICTORY_TEXTURE_REFRESH_BUDGET": "1",
+          "VICTORY_PARTIAL_WRITTEN": "1", "VICTORY_HOST_TEXTURE_SWEEP": "1", "VICTORY_HOLD_UNTIL_READY": "1",
+          "VICTORY_POOL_GAPS_PERCENT": "25", "VICTORY_POOL_TRIM": "1" } } }
       ]
     },
     {
