@@ -124,6 +124,15 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether the flights in the air are settled before a bake reads title
+/// memory on the CPU (`VICTORY_BAKE_SETTLE=0`: no).
+///
+/// 2026-11-28: skin with colour noise like TV static at night.
+fn bake_settle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SETTLE").is_none_or(|v| v != "0"))
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -2334,6 +2343,14 @@ impl State {
         let Some(host) = heap.host() else {
             return;
         };
+        // The flights in the air settled first: with `PLACED_READS` /
+        // `PLACED_ORDER` a submission no longer waits for them, and
+        // `bake_sources` and the pass read the title's constants, records
+        // and textures on the CPU, which flights still in the air may be
+        // writing (colour noise on skin). `VICTORY_BAKE_SETTLE=0`: not.
+        if bake && bake_settle() {
+            crate::host::settle_for_fence();
+        }
         let (sources, cut) = if admit { Self::bake_sources(&self.graphics, p, heap, host.count()) } else { (Vec::new(), 0) };
         // A bake with no time left serves its sources alone.
         let mut alone = admit && left == 0 && !sources.is_empty();
