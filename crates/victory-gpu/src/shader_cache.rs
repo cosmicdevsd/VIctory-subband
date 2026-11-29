@@ -45,6 +45,8 @@ fn mix_switch(
     bytes.extend_from_slice(name.as_bytes());
     bytes.push(b'=');
     if let Some(value) = read(name) {
+        // An empty fallback skip list clears the defaults; unset uses them.
+        bytes.push(1);
         bytes.extend_from_slice(value.as_encoded_bytes());
     }
     bytes.push(0);
@@ -77,6 +79,8 @@ fn build() -> [u8; 32] {
         // executable had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_WIDE_FALLBACK",
+            "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -158,14 +162,21 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let paired = paired_first(c);
-        victory_shader::emit::with_null_fill_named(null_fill_named(c), || {
-            victory_shader::emit::with_early_depth_named(early_depth_named(c), || {
-                victory_shader::emit::with_paired_first(paired, || {
-                    victory_shader::emit::with_wide_first(wide_first(c), || victory_shader::emit::translate(c))
+        let run = || {
+            victory_shader::emit::with_null_fill_named(null_fill_named(c), || {
+                victory_shader::emit::with_early_depth_named(early_depth_named(c), || {
+                    victory_shader::emit::with_paired_first(paired, || {
+                        victory_shader::emit::with_wide_first(wide_first(c), || victory_shader::emit::translate(c))
+                    })
                 })
             })
-        })
-        .map_err(|e| e.to_string())
+        };
+        let result = if victory_shader::emit::wide_fallback_on() {
+            victory_shader::emit::with_wide_fallback_program(&blake3::hash(c).to_hex(), run)
+        } else {
+            run()
+        };
+        result.map_err(|e| e.to_string())
     };
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
@@ -561,5 +572,15 @@ mod tests {
         assert_ne!(k_default, k_analyze);
         assert_ne!(k_analyze, k_both);
         assert_ne!(k_default, k_both);
+    }
+
+    #[test]
+    fn an_empty_wave_wide_skip_list_changes_the_key() {
+        let encode = |value: Option<&str>| {
+            let mut bytes = Vec::new();
+            mix_switch(&mut bytes, "VICTORY_WAVE_WIDE_FALLBACK_SKIP", |_| value.map(Into::into));
+            bytes
+        };
+        assert_ne!(encode(None), encode(Some("")));
     }
 }

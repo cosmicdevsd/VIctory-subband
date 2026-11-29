@@ -487,6 +487,62 @@ pub fn with_wide_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 thread_local! {
+    static WIDE_FALLBACK_SKIPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the wave-wide form can be tried after the other wave64 forms.
+/// The global wave-wide override controls its own retry order.
+pub fn wide_fallback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_WAVE_WIDE_FALLBACK").is_some_and(|v| v == "1")
+            && std::env::var_os("VICTORY_WAVE_WIDE").is_none()
+    })
+}
+
+/// SSR prepass and temporal resolve variants whose wave-wide translations
+/// produced invalid colors on glossy surfaces.
+const WIDE_SKIP_DEFAULT: &[&str] = &[
+    "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
+    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
+    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
+];
+
+/// Applies the fallback's exclusions to the shader's log hash. A custom
+/// `VICTORY_WAVE_WIDE_FALLBACK_SKIP` list replaces the default exclusions.
+/// Hash prefixes are separated by commas or plus signs. An empty list skips none.
+pub fn with_wide_fallback_program<R>(hash: &str, f: impl FnOnce() -> R) -> R {
+    if !wide_fallback_on() {
+        return f();
+    }
+    static LIST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| std::env::var("VICTORY_WAVE_WIDE_FALLBACK_SKIP").ok());
+    let skipped = wide_fallback_skip(hash, list.as_deref());
+    let was = WIDE_FALLBACK_SKIPPED.replace(skipped);
+    let result = f();
+    WIDE_FALLBACK_SKIPPED.set(was);
+    result
+}
+
+fn wide_fallback_skip(hash: &str, list: Option<&str>) -> bool {
+    match list {
+        Some(list) => list.split([',', '+']).map(str::trim).any(|prefix| {
+            !prefix.is_empty()
+                && hash.get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        }),
+        None => WIDE_SKIP_DEFAULT.iter().any(|prefix| hash.starts_with(prefix)),
+    }
+}
+
+#[test]
+fn wave_wide_fallback_exclusions_can_replace_the_reflection_list() {
+    assert!(wide_fallback_skip("068786c4b7e048510000", None));
+    assert!(!wide_fallback_skip("068786c4b7e048510000", Some("")));
+    assert!(!wide_fallback_skip("068786c4b7e048510000", Some("abc,def")));
+    assert!(wide_fallback_skip("abc123", Some("  DeF + ABC, ")));
+}
+
+thread_local! {
     /// See [`with_paired_first`].
     static PAIRED_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -729,6 +785,51 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let original = emit_forms(c, native, p, st, io, res);
+    let refused = match &original {
+        Ok((_, wave)) => *wave == Some(64),
+        Err(ShaderError::Unsupported { what, .. }) => {
+            lower::needs_every_lane(what) || *what == lower::LANE_MASK
+        }
+        Err(_) => false,
+    };
+    if refused
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        && wide_fallback_on()
+        && !WIDE_FIRST.get()
+        && !WIDE_FALLBACK_SKIPPED.get()
+    {
+        // Match the wave-wide form's preference for removing pure skips.
+        // Widening still has to place every group barrier safely.
+        let deep = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+        let skips = ir::without_skips(p, deep).or_else(|| {
+            if deep { ir::without_skips(p, false) } else { None }
+        });
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let again = widen(c, native, skips.as_ref().unwrap_or(p), why);
+        if why {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY wave-wide fallback: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY wave-wide fallback: {e}"),
+            }
+        }
+        if let Ok((shader, Some(32))) = again {
+            return Ok(shader);
+        }
+    }
+    original.map(|(shader, _)| shader)
+}
+
+fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     // A program named in `VICTORY_WAVE_PAIRED_FOR` tries the paired form only when its plain
@@ -753,7 +854,7 @@ pub fn emit(
             }
         }
         if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
-            return paired.map(|(shader, _)| shader);
+            return paired;
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -788,10 +889,7 @@ pub fn emit(
             lower::take_needs();
             lower::take_meets();
             report(name, &again);
-            match again {
-                Ok((shader, Some(32))) => Some(shader),
-                _ => None,
-            }
+            again.ok().filter(|(_, wave)| *wave == Some(32))
         };
         // A program named in `VICTORY_WAVE_PAIRED_FOR` ([`with_paired_first`]) tries the paired
         // form before any other: the forms the chain counts as exact may still be the wrong
@@ -990,13 +1088,13 @@ pub fn emit(
             if i == 1 && selective_on {
                 let base = forms[0].1.as_ref().map_or(st, |f| &f.1);
                 if let Some(again) = selective(false, base, &base_needs) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
             if f.is_some() {
                 let none = std::collections::HashSet::new();
                 if let Some(again) = by_wave(if i == 0 { "" } else { name }, false, (i == 0).then_some(&none)) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
             if let Some((p, st, io, res)) = f {
@@ -1007,7 +1105,7 @@ pub fn emit(
                 }
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -1038,20 +1136,20 @@ pub fn emit(
                 if deep_on && selective_on {
                     let base = forms[0].1.as_ref().map_or(st, |f| &f.1);
                     if let Some(again) = selective(true, base, &base_needs) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
                 if deep.is_some()
                     && let Some(again) = by_wave("without skips, scalars followed", true, None)
                 {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // The paired form ([`emit_paired`]): exact, without barriers inside branches,
@@ -1068,7 +1166,7 @@ pub fn emit(
                 if wide_on {
                     let again = wide_form(deep.as_ref().map(|f| &f.0));
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 if strict {
@@ -1084,7 +1182,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(&format!("local waves ({}), early-outs by the wave", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
             for (name, f) in &forms {
@@ -1094,7 +1192,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
             }
@@ -1102,7 +1200,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -1113,7 +1211,7 @@ pub fn emit(
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     report("local waves (APPROXIMATE, any mask), early-outs by the wave", &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local;
                     }
                 }
                 for (name, f) in &forms {
@@ -1121,14 +1219,14 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local;
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local;
                 }
             }
         }
@@ -1143,21 +1241,7 @@ pub fn emit(
             lower::take_meets();
             report("paired for a divergent lane-mask exchange", &again);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
-            }
-        }
-        // Last of all, for a program that would still ask for 64-lane waves, which this host
-        // refuses outright: the wave-wide form after all (unless `VICTORY_WAVE_WIDE=0`). Every
-        // group barrier it adds now stands behind decisions the two host waves take as one
-        // ([`widen`]). Not before the forms above: the programs they take keep their
-        // translation.
-        let wide_last = !wide_on && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0");
-        if wide_last && matches!(&original, Ok((_, Some(64)))) {
-            let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
-            let again = wide_form(deep.as_ref().map(|f| &f.0));
-            if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again;
             }
         }
         // A divergent first-lane read cannot rely on both host waves reaching a group barrier.
@@ -1185,7 +1269,7 @@ pub fn emit(
             lower::take_meets();
             report("paired, for a lane mask exchanged where not every lane runs", &again);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again;
             }
         }
     }
@@ -1196,6 +1280,9 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
+                && (!native.wave64 || lower::host_max_wave() != 32
+                    || WIDE_FIRST.get()
+                    || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "1"))
                 && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
         {
             let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some());
@@ -1206,7 +1293,6 @@ pub fn emit(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -1220,7 +1306,7 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

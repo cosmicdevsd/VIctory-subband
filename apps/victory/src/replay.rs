@@ -490,7 +490,11 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
                     let fill = victory_shader::emit::null_fill_names_any() && victory_shader::emit::null_fill_named(hash);
                     let translated = victory_shader::emit::with_null_fill_named(fill, || {
                         victory_shader::emit::with_early_depth_named(early, || {
-                            victory_shader::emit::with_paired_first(paired, || victory_shader::emit::translate(&bytes))
+                            victory_shader::emit::with_paired_first(paired, || {
+                                victory_shader::emit::with_wide_fallback_program(&blake3::hash(&bytes).to_hex(), || {
+                                    victory_shader::emit::translate(&bytes)
+                                })
+                            })
                         })
                     });
                     match translated {

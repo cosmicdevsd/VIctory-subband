@@ -481,7 +481,8 @@ fn translate(
     };
     // The hash a run's log names the shader by (`hash=` in "first bind",
     // "shader does not translate", "host pipeline refused").
-    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+    let container_hash = blake3::hash(&bytes).to_hex();
+    let hash = &container_hash[..16];
     // Diagnostics: `VICTORY_TRANSLATE_ONLY=<hash prefix>,...` translates
     // those containers alone.
     static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -547,14 +548,18 @@ fn translate(
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // (`VICTORY_WAVE_PAIRED_FOR`: the paired form for the programs it names, as a run has it)
-    let paired = emit::paired_names_any() && emit::paired_named(&hash);
+    let paired = emit::paired_names_any() && emit::paired_named(hash);
     // (`VICTORY_EARLY_DEPTH_FOR`: early depth for the programs it names, as a run has it)
-    let early = emit::early_depth_names_any() && emit::early_depth_named(&hash);
+    let early = emit::early_depth_names_any() && emit::early_depth_named(hash);
     // (`VICTORY_NULL_FILL_FOR`: the fill for all-zero samples, likewise)
-    let fill = emit::null_fill_names_any() && emit::null_fill_named(&hash);
+    let fill = emit::null_fill_names_any() && emit::null_fill_named(hash);
     emit::with_null_fill_named(fill, || {
         emit::with_early_depth_named(early, || {
-            emit::with_paired_first(paired, || translate_programs(&container, programs, &example, t, checks))
+            emit::with_paired_first(paired, || {
+                emit::with_wide_fallback_program(&container_hash, || {
+                    translate_programs(&container, programs, &example, t, checks)
+                })
+            })
         })
     });
     if let (Some(dir), Some(before)) = (dump, before) {
