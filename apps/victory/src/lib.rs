@@ -26,7 +26,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "victory",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on Windows",
+    // `--version` prints [`version_line`], not clap's own line.
+    disable_version_flag = true
 )]
 struct Cli {
     #[command(subcommand)]
@@ -164,6 +166,8 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Print the engine's version: [`version_line`].
+    Version,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -182,6 +186,7 @@ enum Console {
 /// with one of them runs the engine (the launcher's own executable included).
 pub const COMMANDS: &[&str] = &[
     "inspect", "census", "lib-exports", "shader-info", "translate", "shaders", "warm", "run", "replay", "config",
+    "version",
 ];
 
 /// Whether this process was started to run the engine: an engine command first,
@@ -191,8 +196,37 @@ pub fn is_engine_command() -> bool {
         || std::env::args_os().nth(1).is_some_and(|a| COMMANDS.iter().any(|c| a == *c))
 }
 
+/// One line for `victory --version` and `victory version`:
+/// `VIctory <version> (<day>) <channel>`.
+/// `<version>` is this crate's version. `<day>` is `VI_BUILD_DATE` when a release
+/// set it (a local build leaves it out). `<channel>` is `dev` or `stable`, from
+/// `VI_CHANNEL` (`dev` only when that variable is `dev`). The launcher reads this
+/// line to know which engine it is starting.
+pub fn version_line() -> String {
+    let day = option_env!("VI_BUILD_DATE").filter(|d| !d.is_empty());
+    let channel = if matches!(option_env!("VI_CHANNEL"), Some("dev")) { "dev" } else { "stable" };
+    format_version_line(env!("CARGO_PKG_VERSION"), day, channel)
+}
+
+/// `version_line` with the parts given, so the shape can be tested without a rebuild.
+pub fn format_version_line(version: &str, day: Option<&str>, channel: &str) -> String {
+    match day {
+        Some(day) if !day.is_empty() => format!("VIctory {version} ({day}) {channel}"),
+        _ => format!("VIctory {version} {channel}"),
+    }
+}
+
+fn version_flag() -> bool {
+    std::env::args_os().nth(1).is_some_and(|a| a == "--version" || a == "-V")
+}
+
 /// Parses the command line and runs the command.
 pub fn main() -> Result<()> {
+    // Before logging, so the line is the only thing on stdout and nothing is set up.
+    if version_flag() {
+        println!("{}", version_line());
+        return Ok(());
+    }
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -262,6 +296,10 @@ pub fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::Version => {
+            println!("{}", version_line());
+            Ok(())
+        }
     }
 }
 
@@ -309,4 +347,19 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_line_names_the_version_the_day_and_the_channel() {
+        assert_eq!(format_version_line("1.2.3", Some("2026-11-28"), "stable"), "VIctory 1.2.3 (2026-11-28) stable");
+        assert_eq!(format_version_line("1.2.3", None, "dev"), "VIctory 1.2.3 dev");
+        assert_eq!(format_version_line("1.2.3", Some(""), "dev"), "VIctory 1.2.3 dev");
+        let line = version_line();
+        assert!(line.starts_with(concat!("VIctory ", env!("CARGO_PKG_VERSION"))), "{line}");
+        assert!(line.ends_with(" stable") || line.ends_with(" dev"), "{line}");
+    }
 }

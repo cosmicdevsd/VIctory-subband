@@ -24,8 +24,10 @@ The **Release** workflow (`.github/workflows/launcher-release.yml`) releases
 the launcher by itself when a push to `main` changes it (`apps/vi-launcher`,
 `scripts/launcher`): the next version after the last `v<version>` tag, its
 notes the launcher's commits since then, and `latest.json` on GitHub Pages for
-the launchers' updates. A push that changes nothing of the launcher starts
-nothing. The engine (or both, or a dev pre-release) is released by hand.
+the launchers' updates. A stable engine release publishes `engine.json` there
+too (a dev engine release, `engine-dev.json`), in the same deploy. A push that
+changes nothing of the launcher starts nothing. The engine (or both, or a dev
+pre-release) is released by hand.
 
 `cargo xtask rules` prints the repository rules' findings without the test
 harness; `cargo xtask install-hooks` makes every commit run the asset policy.

@@ -375,7 +375,14 @@ pub fn execute(plan: &Plan, running: &Running, cancelled: &Arc<std::sync::atomic
         let _ = events.send(Event::Started(step.id));
         let log = log_path(step.id);
         let child = match spawn(&plan, &step, &log) {
-            Ok(c) => c,
+            Ok(c) => {
+                // The new exe has started, so the previous one kept beside it
+                // (an engine update) is no longer the way back.
+                if step.id != StepId::Build {
+                    crate::update::retire_previous_engine(&plan.victory);
+                }
+                c
+            }
             Err(e) => {
                 let _ = std::fs::write(&log, format!("could not start the {} step: {e}\n", step.id.key()));
                 let _ = events.send(Event::Failed { step: step.id, code: None, log });

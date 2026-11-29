@@ -1,7 +1,9 @@
-//! Keeping the launcher and the build up to date. The fork's GitHub Pages
-//! site serves `latest.json`, the manifest of the newest release; when Pages
-//! cannot be reached the newest GitHub release is asked for the same manifest
-//! (it is one of its assets). The manifest names, for each platform, the
+//! Keeping the launcher and the engine up to date. The fork's GitHub Pages
+//! site serves `latest.json`, the manifest of the newest launcher release, and
+//! `engine.json` (a dev launcher reads `engine-dev.json`) for the engine; when
+//! Pages cannot be reached, the newest GitHub release is asked for the same
+//! launcher manifest, and the newest `engine-v*` release (a dev launcher,
+//! `dev-engine-v*`) for the engine's. A manifest names, for each platform, the
 //! bundle's address, size and SHA-256: a bundle that does not match is never
 //! unpacked. Only HTTPS addresses on GitHub's own hosts are followed.
 use std::io::Read;
@@ -70,22 +72,49 @@ pub struct Sources {
 }
 
 impl Sources {
+    fn hosts() -> Vec<String> {
+        [
+            "edsuuu.github.io",
+            "api.github.com",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
     pub fn fork() -> Self {
         Self {
             pages: "https://edsuuu.github.io/VI-BR-PORT/latest.json".into(),
             releases_api: "https://api.github.com/repos/edsuuu/VI-BR-PORT/releases/latest".into(),
-            hosts: [
-                "edsuuu.github.io",
-                "api.github.com",
-                "github.com",
-                "objects.githubusercontent.com",
-                "release-assets.githubusercontent.com",
-            ]
-            .map(String::from)
-            .to_vec(),
+            hosts: Self::hosts(),
             allow_http: false,
         }
     }
+
+    /// The engine's manifest: `engine.json` for a stable launcher, `engine-dev.json`
+    /// for a dev one. The release list is the fallback, because an engine release
+    /// is never the repository's latest release (that stays a launcher release).
+    pub fn engine() -> Self {
+        Self {
+            pages: format!("https://edsuuu.github.io/VI-BR-PORT/{}", engine_manifest_name(DEV)),
+            releases_api: "https://api.github.com/repos/edsuuu/VI-BR-PORT/releases?per_page=100".into(),
+            hosts: Self::hosts(),
+            allow_http: false,
+        }
+    }
+}
+
+/// The Pages file an engine release writes. Stable and dev are different files,
+/// so a dev pre-release never replaces the engine a stable launcher follows.
+pub fn engine_manifest_name(dev: bool) -> &'static str {
+    if dev { "engine-dev.json" } else { "engine.json" }
+}
+
+/// The tag prefix of that channel's engine releases (`engine-v1.2.3`, `dev-engine-v1.2.3`).
+pub fn engine_tag_prefix(dev: bool) -> &'static str {
+    if dev { "dev-engine-v" } else { "engine-v" }
 }
 
 #[derive(Debug)]
@@ -192,7 +221,13 @@ fn read_manifest(sources: &Sources, url: &str) -> Result<Manifest, UpdateError> 
         .limit(MANIFEST_LIMIT)
         .read_to_string()
         .map_err(|e| UpdateError::Network(e.to_string()))?;
-    let manifest: Manifest = serde_json::from_str(&text).map_err(|e| UpdateError::Manifest(e.to_string()))?;
+    parse_manifest(sources, &text)
+}
+
+/// The manifest's own checks, apart from fetching it: format 1, a version, and
+/// for each bundle an address on the fork's hosts and a SHA-256.
+fn parse_manifest(sources: &Sources, text: &str) -> Result<Manifest, UpdateError> {
+    let manifest: Manifest = serde_json::from_str(text).map_err(|e| UpdateError::Manifest(e.to_string()))?;
     if manifest.format != 1 {
         return Err(UpdateError::Manifest(format!("format {}", manifest.format)));
     }
@@ -208,6 +243,8 @@ fn read_manifest(sources: &Sources, url: &str) -> Result<Manifest, UpdateError> 
 
 #[derive(Deserialize)]
 struct Release {
+    #[serde(default)]
+    tag_name: String,
     #[serde(default)]
     assets: Vec<ReleaseAsset>,
 }
@@ -253,16 +290,74 @@ pub fn check(sources: &Sources) -> Result<Option<Found>, UpdateError> {
     Ok((theirs > ours).then_some(found))
 }
 
+/// The engine manifest: from Pages, else from the newest release of this
+/// launcher's channel whose tag has the engine prefix and which carries the
+/// manifest as an asset. Engine releases are not the repository's latest.
+pub fn engine_latest(sources: &Sources) -> Result<Found, UpdateError> {
+    let pages_error = match read_manifest(sources, &sources.pages) {
+        Ok(manifest) => return Ok(Found { manifest, source: "GitHub Pages" }),
+        Err(e) => e,
+    };
+    let mut response = get(sources, &sources.releases_api, "application/vnd.github+json").map_err(|e| match (&pages_error, &e) {
+        (UpdateError::NotFound(_), UpdateError::NotFound(_)) => UpdateError::NoRelease,
+        _ => UpdateError::Network(format!("{pages_error}; releases: {e}")),
+    })?;
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MANIFEST_LIMIT)
+        .read_to_string()
+        .map_err(|e| UpdateError::Network(e.to_string()))?;
+    let url = release_manifest_url(&text, engine_manifest_name(DEV), engine_tag_prefix(DEV)).map_err(|e| match (&pages_error, &e) {
+        (UpdateError::NotFound(_), UpdateError::NoRelease) => UpdateError::NoRelease,
+        _ => UpdateError::Manifest(format!("{pages_error}; {e}")),
+    })?;
+    let manifest = read_manifest(sources, &url)?;
+    Ok(Found { manifest, source: "GitHub Releases" })
+}
+
+/// The address of `asset` on the first release whose tag starts with `prefix`.
+/// GitHub lists releases newest first, so the first match is the newest.
+fn release_manifest_url(text: &str, asset: &str, prefix: &str) -> Result<String, UpdateError> {
+    let releases: Vec<Release> = serde_json::from_str(text).map_err(|e| UpdateError::Manifest(e.to_string()))?;
+    releases
+        .iter()
+        .filter(|r| r.tag_name.starts_with(prefix))
+        .find_map(|r| r.assets.iter().find(|a| a.name == asset).map(|a| a.browser_download_url.clone()))
+        .ok_or(UpdateError::NoRelease)
+}
+
+/// Whether `published` is a newer engine than `have`. No installed version
+/// (nothing there, or a build that does not print [`parse_version_line`]) counts
+/// as older: the published engine is the one to get.
+pub fn engine_is_newer(published: &str, have: Option<&str>) -> bool {
+    let Ok(theirs) = semver::Version::parse(published) else { return false };
+    match have.and_then(|v| semver::Version::parse(v).ok()) {
+        Some(ours) => theirs > ours,
+        None => true,
+    }
+}
+
 /// Downloads this platform's bundle, checks it against the manifest and
 /// unpacks it into a folder of its own; `progress` gets the bytes so far.
 pub fn download(sources: &Sources, manifest: &Manifest, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, UpdateError> {
+    download_into(sources, manifest, &format!("{}-{}", manifest.version, platform()), progress)
+}
+
+/// The engine's bundle. Its folder is named apart from a launcher bundle of
+/// the same version, which lands in the same downloads directory.
+pub fn download_engine(sources: &Sources, manifest: &Manifest, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, UpdateError> {
+    download_into(sources, manifest, &format!("engine-{}-{}", manifest.version, platform()), progress)
+}
+
+fn download_into(sources: &Sources, manifest: &Manifest, name: &str, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, UpdateError> {
     let asset = manifest.assets.get(platform()).ok_or(UpdateError::NoAsset(platform()))?;
     if asset.size > BUNDLE_LIMIT {
         return Err(UpdateError::Manifest(format!("a bundle of {} bytes", asset.size)));
     }
     let dir = paths::downloads_dir();
     std::fs::create_dir_all(&dir).map_err(|e| UpdateError::Unpack(e.to_string()))?;
-    let archive = dir.join(format!("{}-{}.zip", manifest.version, platform()));
+    let archive = dir.join(format!("{name}.zip"));
     let response = get(sources, &asset.url, "application/octet-stream")?;
     let mut reader = response.into_body().into_with_config().limit(asset.size + 1).reader();
     let got = {
@@ -291,7 +386,7 @@ pub fn download(sources: &Sources, manifest: &Manifest, progress: &dyn Fn(u64, u
         let _ = std::fs::remove_file(&archive);
         return Err(UpdateError::Mismatch { expected: asset.sha256.clone(), got });
     }
-    let out = dir.join(format!("{}-{}", manifest.version, platform()));
+    let out = dir.join(name);
     let _ = std::fs::remove_dir_all(&out);
     unpack(&archive, &out)?;
     Ok(out)
@@ -338,6 +433,189 @@ pub fn install(unpacked: &Path, install_dir: &Path) -> Result<(), UpdateError> {
         self_replace::self_replace(&own).map_err(|e| UpdateError::Unpack(e.to_string()))?;
     }
     Ok(())
+}
+
+/// The file name of the engine kept beside the new one until that one has started.
+pub const PREVIOUS_ENGINE: &str = "victory.exe.old";
+
+/// Where the engine in use came from, so the window can say it and so a file
+/// the player picked is not replaced without asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineOrigin {
+    /// Found next to the launcher, or built in the checkout it runs from.
+    Beside,
+    /// `victory_exe` in the settings: a file the player picked.
+    Chosen,
+    /// The copy this launcher downloaded into its own data folder.
+    Downloaded,
+}
+
+pub fn engine_origin(exe: &Path, chosen: Option<&Path>) -> EngineOrigin {
+    if same_path(exe, &paths::downloaded_engine()) {
+        EngineOrigin::Downloaded
+    } else if chosen.is_some_and(|c| same_path(exe, c)) {
+        EngineOrigin::Chosen
+    } else {
+        EngineOrigin::Beside
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return a == b;
+    }
+    let norm = |p: &Path| p.components().map(|c| c.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    norm(a) == norm(b)
+}
+
+/// What `victory --version` prints, once it has been read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineVersion {
+    pub version: String,
+    pub day: Option<String>,
+    pub channel: String,
+}
+
+impl EngineVersion {
+    /// The version, the day when the line had one, and the channel.
+    pub fn label(&self) -> String {
+        match &self.day {
+            Some(day) if !day.is_empty() => format!("{} ({day}) {}", self.version, self.channel),
+            _ => format!("{} {}", self.version, self.channel),
+        }
+    }
+}
+
+/// `VIctory <version> (<day>) <channel>`, the day omitted when the build had none.
+pub fn parse_version_line(line: &str) -> Option<EngineVersion> {
+    let rest = line.trim().strip_prefix("VIctory ")?;
+    let (version, rest) = rest.split_once(' ')?;
+    if version.is_empty() || !version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let (day, channel) = if let Some(rest) = rest.strip_prefix('(') {
+        let (day, channel) = rest.split_once(") ")?;
+        if day.is_empty() {
+            return None;
+        }
+        (Some(day.to_owned()), channel)
+    } else {
+        (None, rest)
+    };
+    if channel != "dev" && channel != "stable" {
+        return None;
+    }
+    Some(EngineVersion { version: version.to_owned(), day, channel: channel.to_owned() })
+}
+
+#[derive(Serialize, Deserialize)]
+struct VersionCache {
+    hash: String,
+    line: Option<String>,
+}
+
+/// The engine's version, from `--version`. The exe's SHA-256 is remembered, so
+/// a later open of the same file does not start it again; a new exe is asked once.
+pub fn installed_version(exe: &Path) -> Option<EngineVersion> {
+    let hash = crate::run::file_sha256(exe).ok()?;
+    if let Some(hit) = read_version_cache(&hash) {
+        return hit;
+    }
+    let text = run_version(exe)?;
+    // Stored either way, parsed or not, so a build that prints something else
+    // is not asked on every open.
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    let parsed = line.and_then(parse_version_line);
+    write_version_cache(&hash, line);
+    parsed
+}
+
+fn read_version_cache(hash: &str) -> Option<Option<EngineVersion>> {
+    let text = std::fs::read_to_string(version_cache_path()).ok()?;
+    let cache: VersionCache = serde_json::from_str(&text).ok()?;
+    (cache.hash == hash).then(|| cache.line.as_deref().and_then(parse_version_line))
+}
+
+fn write_version_cache(hash: &str, line: Option<&str>) {
+    let path = version_cache_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let cache = VersionCache { hash: hash.to_owned(), line: line.map(str::to_owned) };
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn version_cache_path() -> PathBuf {
+    paths::data_dir().join("engine-version.json")
+}
+
+/// Runs `victory.exe --version` and returns what it wrote. Nothing is cached
+/// when the process cannot be started, so the next open tries again.
+fn run_version(exe: &Path) -> Option<String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window of its own: the launcher has none either.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd.output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Puts the bundle's `victory.exe` in place of `current`. The file that was
+/// there is renamed to `victory.exe.old` beside it and stays until the new one
+/// has been started once ([`retire_previous_engine`]). The shaders and the
+/// warm-up are left to the stamp: it is keyed on the exe's hash, so the next
+/// Play sees a new exe and prepares them again.
+pub fn replace_engine(unpacked: &Path, current: &Path) -> Result<(), UpdateError> {
+    let new_exe = find_bundled_exe(unpacked)?;
+    if let Some(parent) = current.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+    }
+    if current.is_file() {
+        let old = current.with_file_name(PREVIOUS_ENGINE);
+        // One generation only: a previous `.old` is the one before that.
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(current, &old).map_err(|e| UpdateError::Unpack(format!("{}: {e}", old.display())))?;
+        if let Err(e) = std::fs::copy(&new_exe, current) {
+            let _ = std::fs::rename(&old, current);
+            return Err(UpdateError::Unpack(format!("{}: {e}", current.display())));
+        }
+    } else if let Err(e) = std::fs::copy(&new_exe, current) {
+        return Err(UpdateError::Unpack(format!("{}: {e}", current.display())));
+    }
+    Ok(())
+}
+
+fn find_bundled_exe(root: &Path) -> Result<PathBuf, UpdateError> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = std::fs::read_dir(&dir).map_err(|e| UpdateError::Unpack(e.to_string()))?;
+        for entry in read {
+            let entry = entry.map_err(|e| UpdateError::Unpack(e.to_string()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.file_name().is_some_and(|n| n == paths::VICTORY_EXE) {
+                return Ok(path);
+            }
+        }
+    }
+    Err(UpdateError::Unpack("the bundle has no victory.exe".into()))
+}
+
+/// The new engine has started: the previous one, kept beside it, can go.
+pub fn retire_previous_engine(current: &Path) {
+    let old = current.with_file_name(PREVIOUS_ENGINE);
+    if old.is_file() {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path, skip: &Path) -> Result<(), UpdateError> {
@@ -446,5 +724,65 @@ mod tests {
         let bad = latest(&s).unwrap();
         assert!(matches!(download(&s, &bad.manifest, &|_, _| {}), Err(UpdateError::Mismatch { .. })));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn the_version_line_parses_with_and_without_the_day() {
+        let full = parse_version_line("VIctory 1.2.3 (2026-11-28) stable").unwrap();
+        assert_eq!(full.version, "1.2.3");
+        assert_eq!(full.day.as_deref(), Some("2026-11-28"));
+        assert_eq!(full.channel, "stable");
+        assert_eq!(full.label(), "1.2.3 (2026-11-28) stable");
+        let dev = parse_version_line("  VIctory 0.1.0 dev  ").unwrap();
+        assert_eq!(dev.day, None);
+        assert_eq!(dev.channel, "dev");
+        assert!(parse_version_line("victory 0.1.0").is_none());
+        assert!(parse_version_line("VIctory 0.1.0 beta").is_none());
+        assert!(engine_is_newer("1.2.0", Some("1.1.0")));
+        assert!(!engine_is_newer("1.1.0", Some("1.1.0")));
+        assert!(engine_is_newer("1.2.0", None));
+    }
+
+    #[test]
+    fn an_engine_manifest_names_the_zip() {
+        let raw = r#"{"format":1,"version":"1.2.0","published":"2026-11-28","notes_url":"https://github.com/edsuuu/VI-BR-PORT/releases/tag/engine-v1.2.0","assets":{"windows-x64":{"url":"https://github.com/edsuuu/VI-BR-PORT/releases/download/engine-v1.2.0/VIctory-1.2.0-windows-x64.zip","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":42}}}"#;
+        let manifest = parse_manifest(&Sources::fork(), raw).unwrap();
+        assert_eq!(manifest.version, "1.2.0");
+        assert_eq!(manifest.published.as_deref(), Some("2026-11-28"));
+        assert!(manifest.notes_url.unwrap().contains("engine-v1.2.0"));
+        assert_eq!(manifest.assets["windows-x64"].size, 42);
+        assert!(parse_manifest(&Sources::fork(), r#"{"format":2,"version":"1.0.0","assets":{}}"#).is_err());
+    }
+
+    #[test]
+    fn the_engine_release_is_not_the_repositories_latest() {
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let list = format!(
+            r#"[
+                {{"tag_name":"v9.0.0","assets":[{{"name":"latest.json","browser_download_url":"https://github.com/edsuuu/VI-BR-PORT/releases/download/v9.0.0/latest.json"}}]}},
+                {{"tag_name":"dev-engine-v3.0.0","assets":[{{"name":"engine-dev.json","browser_download_url":"https://github.com/edsuuu/VI-BR-PORT/releases/download/dev-engine-v3.0.0/engine-dev.json"}}]}},
+                {{"tag_name":"engine-v1.2.0","assets":[{{"name":"engine.json","browser_download_url":"https://github.com/edsuuu/VI-BR-PORT/releases/download/engine-v1.2.0/engine.json"}},{{"name":"VIctory-1.2.0-windows-x64.zip","browser_download_url":"https://github.com/x","sha256":"{sha}"}}]}}
+            ]"#
+        );
+        assert!(release_manifest_url(&list, "engine.json", "engine-v").unwrap().contains("engine-v1.2.0"));
+        assert!(release_manifest_url(&list, "engine-dev.json", "dev-engine-v").unwrap().contains("dev-engine-v3.0.0"));
+        assert!(release_manifest_url(&list, "engine.json", "dev-engine-v").is_err());
+    }
+
+    #[test]
+    fn replacing_the_engine_keeps_the_old_one_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("victory.exe");
+        std::fs::write(&current, b"old").unwrap();
+        let unpacked = dir.path().join("unpacked");
+        std::fs::create_dir_all(unpacked.join("bundle")).unwrap();
+        std::fs::write(unpacked.join("bundle").join("victory.exe"), b"new").unwrap();
+        std::fs::write(unpacked.join("LICENSE"), b"license").unwrap();
+        replace_engine(&unpacked, &current).unwrap();
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
+        assert_eq!(std::fs::read(dir.path().join("victory.exe.old")).unwrap(), b"old");
+        retire_previous_engine(&current);
+        assert!(!dir.path().join("victory.exe.old").exists());
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
     }
 }

@@ -37,6 +37,12 @@ pub fn downloads_dir() -> PathBuf {
     data_dir().join("updates")
 }
 
+/// The engine this launcher downloaded, in its own data folder: not a file
+/// the player picked, and not the one that sits next to the launcher.
+pub fn downloaded_engine() -> PathBuf {
+    data_dir().join("engine").join(VICTORY_EXE)
+}
+
 /// The folder the launcher's executable is in.
 pub fn install_dir() -> PathBuf {
     std::env::current_exe()

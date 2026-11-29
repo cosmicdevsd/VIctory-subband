@@ -99,6 +99,35 @@ enum Update {
     Failed(String),
 }
 
+/// The engine's own update, kept apart from the launcher's so one download
+/// does not cancel the other.
+enum EngineUpdate {
+    Idle,
+    Checking(Receiver<Result<Found, update::UpdateError>>),
+    UpToDate,
+    NoRelease,
+    Available(Found),
+    /// A file the player picked: the path was shown, and the next click replaces it.
+    Confirm(Found),
+    Downloading {
+        found: Found,
+        dest: PathBuf,
+        /// Set `victory_exe` afterwards: there was no engine, so this is the launcher's copy.
+        remember: bool,
+        done: Arc<AtomicU64>,
+        total: u64,
+        result: Receiver<Result<PathBuf, String>>,
+    },
+    /// The zip is checked. It is put in place once nothing is running.
+    Fetched { unpacked: PathBuf, dest: PathBuf, remember: bool, version: String },
+    Failed(String),
+}
+
+struct EngineProbe {
+    exe: PathBuf,
+    version: Option<update::EngineVersion>,
+}
+
 /// The Logs view: which step's log, its text and when it was last read.
 struct Logs {
     step: StepId,
@@ -124,6 +153,16 @@ pub struct App {
     game: Option<Result<PathBuf, GameProblem>>,
     prep: Option<Prep>,
     update: Update,
+    engine_update: EngineUpdate,
+    /// The manifest the last engine check found, compared again when the exe's version arrives.
+    engine_found: Option<Found>,
+    /// Ask for the download as soon as the check knows there is one (the button was already pressed).
+    engine_download_queued: bool,
+    /// The exe whose version was asked for, and the answer.
+    engine_watch: Option<PathBuf>,
+    engine_version: Option<update::EngineVersion>,
+    engine_probed: bool,
+    engine_probe: Option<Receiver<EngineProbe>>,
     logs: Logs,
     /// The flags as typed in their text box, saved by its button.
     flags_text: String,
@@ -163,6 +202,13 @@ impl App {
             game,
             prep: None,
             update: Update::Idle,
+            engine_update: EngineUpdate::Idle,
+            engine_found: None,
+            engine_download_queued: false,
+            engine_watch: None,
+            engine_version: None,
+            engine_probed: false,
+            engine_probe: None,
             logs: Logs { step: StepId::Open, follow: true, text: String::new(), read_at: None, back: View::Play },
             flags_text: String::new(),
             flags_note: None,
@@ -177,6 +223,7 @@ impl App {
         app.flags_text = flags::with_base(&app.config.flags, &options::base_flags());
         if app.config.updates_on() {
             app.check_updates(ctx);
+            app.check_engine(ctx);
         }
         // VI_LAUNCHER_VIEW=settings|logs opens on that view (for screenshots
         // of the window without clicking through it).
@@ -433,12 +480,265 @@ impl App {
             _ => None,
         }
     }
+
+    fn check_engine(&mut self, ctx: &egui::Context) {
+        if matches!(self.engine_update, EngineUpdate::Checking(_) | EngineUpdate::Downloading { .. } | EngineUpdate::Fetched { .. }) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::engine_latest(&update::Sources::engine()));
+            ctx.request_repaint();
+        });
+        self.engine_update = EngineUpdate::Checking(rx);
+    }
+
+    /// The exe Play would start, including one a checkout has not built yet.
+    fn engine_exe(&self) -> Option<PathBuf> {
+        match self.make_plan() {
+            Ok(plan) => Some(plan.victory),
+            Err(PlanProblem::NoGame) => {
+                let chosen = self.config.victory_exe.as_deref().map(std::path::Path::new);
+                paths::find_victory(chosen, &self.current_run().build)
+            }
+            Err(PlanProblem::NoVictory(_)) => None,
+        }
+    }
+
+    /// A checkout builds `victory.exe` on Play, so a downloaded one would be overwritten.
+    fn engine_is_built_here(&self) -> bool {
+        self.config.victory_exe.is_none() && self.checkout.is_some()
+    }
+
+    fn engine_origin(&self, exe: &std::path::Path) -> update::EngineOrigin {
+        let chosen = self.config.victory_exe.as_deref().map(std::path::Path::new);
+        update::engine_origin(exe, chosen)
+    }
+
+    fn engine_installing(&self) -> bool {
+        matches!(self.engine_update, EngineUpdate::Downloading { .. } | EngineUpdate::Fetched { .. } | EngineUpdate::Checking(_))
+    }
+
+    /// Compares the published engine with the one in use, once its version is known.
+    fn decide_engine_offer(&mut self) {
+        // A checkout rebuilds victory.exe on Play, which would throw a downloaded
+        // exe away. The row still shows the version; there is nothing to replace.
+        if self.engine_is_built_here() {
+            if matches!(self.engine_update, EngineUpdate::Available(_) | EngineUpdate::Confirm(_)) {
+                self.engine_update = EngineUpdate::Idle;
+            }
+            return;
+        }
+        if self.engine_installing() {
+            return;
+        }
+        if self.engine_exe().is_some_and(|p| p.is_file()) && !self.engine_probed {
+            return;
+        }
+        let Some(found) = self.engine_found.clone() else { return };
+        let have = self.engine_version.as_ref().map(|v| v.version.as_str());
+        if update::engine_is_newer(&found.manifest.version, have) {
+            self.engine_update = match &self.engine_update {
+                EngineUpdate::Confirm(_) => EngineUpdate::Confirm(found),
+                _ => EngineUpdate::Available(found),
+            };
+        } else {
+            self.engine_update = EngineUpdate::UpToDate;
+        }
+    }
+
+    fn watch_engine(&mut self, ctx: &egui::Context) {
+        let exe = self.engine_exe().filter(|p| p.is_file());
+        let Some(exe) = exe else {
+            self.engine_watch = None;
+            self.engine_version = None;
+            self.engine_probed = true;
+            self.engine_probe = None;
+            return;
+        };
+        if self.engine_watch.as_ref() != Some(&exe) {
+            self.engine_watch = Some(exe.clone());
+            self.engine_version = None;
+            self.engine_probed = false;
+            self.engine_probe = None;
+        }
+        if self.engine_probed || self.engine_probe.is_some() || self.options_locked() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        let asked = exe.clone();
+        std::thread::spawn(move || {
+            let version = update::installed_version(&asked);
+            let _ = tx.send(EngineProbe { exe: asked, version });
+            ctx.request_repaint();
+        });
+        self.engine_probe = Some(rx);
+    }
+
+    fn engine_logic(&mut self, ctx: &egui::Context) {
+        self.watch_engine(ctx);
+        let report = self.engine_probe.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(report) = report {
+            if self.engine_watch.as_ref() == Some(&report.exe) {
+                self.engine_version = report.version;
+                self.engine_probed = true;
+            }
+            self.engine_probe = None;
+            self.decide_engine_offer();
+        }
+        let checked = match &self.engine_update {
+            EngineUpdate::Checking(rx) => rx.try_recv().ok(),
+            _ => None,
+        };
+        if let Some(result) = checked {
+            match result {
+                Ok(found) => {
+                    self.engine_found = Some(found);
+                    self.engine_update = EngineUpdate::Idle;
+                    self.decide_engine_offer();
+                }
+                Err(update::UpdateError::NoRelease) => {
+                    self.engine_download_queued = false;
+                    self.engine_update = EngineUpdate::NoRelease;
+                }
+                Err(e) => {
+                    self.engine_download_queued = false;
+                    self.engine_update = EngineUpdate::Failed(e.to_string());
+                }
+            }
+        }
+        let downloaded = match &self.engine_update {
+            EngineUpdate::Downloading { found, dest, remember, result, .. } => {
+                let version = found.manifest.version.clone();
+                let dest = dest.clone();
+                let remember = *remember;
+                result.try_recv().ok().map(|r| (r, dest, remember, version))
+            }
+            _ => None,
+        };
+        if let Some((result, dest, remember, version)) = downloaded {
+            self.engine_update = match result {
+                Ok(unpacked) => EngineUpdate::Fetched { unpacked, dest, remember, version },
+                Err(e) => EngineUpdate::Failed(e),
+            };
+        }
+        let queued = if self.engine_download_queued && !self.options_locked() {
+            match &self.engine_update {
+                EngineUpdate::Available(found) => Some(found.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(found) = queued {
+            self.engine_download_queued = false;
+            if self.hand_chosen_engine() {
+                self.engine_update = EngineUpdate::Confirm(found);
+            } else {
+                self.begin_engine_download(ctx, found);
+            }
+        }
+        let ready = match &self.engine_update {
+            EngineUpdate::Fetched { unpacked, dest, remember, version } if !self.options_locked() => {
+                Some((unpacked.clone(), dest.clone(), *remember, version.clone()))
+            }
+            _ => None,
+        };
+        if let Some((unpacked, dest, remember, version)) = ready {
+            self.place_engine(&unpacked, &dest, remember, &version);
+        }
+    }
+
+    fn hand_chosen_engine(&self) -> bool {
+        self.engine_exe().is_some_and(|exe| exe.is_file() && self.engine_origin(&exe) == update::EngineOrigin::Chosen)
+    }
+
+    fn begin_engine_download(&mut self, ctx: &egui::Context, found: Found) {
+        if self.options_locked() || self.engine_is_built_here() {
+            return;
+        }
+        let existing = self.engine_exe().filter(|p| p.is_file());
+        let remember = existing.is_none();
+        let dest = existing.unwrap_or_else(paths::downloaded_engine);
+        let done = Arc::new(AtomicU64::new(0));
+        let total = found.manifest.assets.get(update::platform()).map_or(0, |a| a.size);
+        let (tx, rx) = channel();
+        let (d, m, c) = (done.clone(), found.manifest.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let progress = |n: u64, _| {
+                d.store(n, Ordering::Relaxed);
+                c.request_repaint();
+            };
+            let _ = tx.send(update::download_engine(&update::Sources::engine(), &m, &progress).map_err(|e| e.to_string()));
+            c.request_repaint();
+        });
+        self.engine_update = EngineUpdate::Downloading { found, dest, remember, done, total, result: rx };
+    }
+
+    fn place_engine(&mut self, unpacked: &std::path::Path, dest: &std::path::Path, remember: bool, version: &str) {
+        match update::replace_engine(unpacked, dest) {
+            Ok(()) => {
+                if remember {
+                    self.config.victory_exe = Some(dest.display().to_string());
+                    self.save();
+                }
+                // The file changed: ask `--version` again, and the stamp will see the new hash.
+                self.engine_watch = None;
+                self.engine_version = None;
+                self.engine_probed = false;
+                self.engine_probe = None;
+                self.engine_update = EngineUpdate::UpToDate;
+                self.notice = Some(text::fill(self.language, "engine.update.done", &[version]));
+            }
+            Err(e) => self.engine_update = EngineUpdate::Failed(e.to_string()),
+        }
+    }
+
+    /// The big button when there is no engine: download the published one.
+    fn queue_engine_download(&mut self, ctx: &egui::Context) {
+        if self.options_locked() {
+            return;
+        }
+        match &self.engine_update {
+            EngineUpdate::Available(found) => {
+                let found = found.clone();
+                self.begin_engine_download(ctx, found);
+            }
+            EngineUpdate::Downloading { .. } | EngineUpdate::Fetched { .. } | EngineUpdate::Confirm(_) => {}
+            EngineUpdate::Checking(_) => self.engine_download_queued = true,
+            _ => {
+                self.engine_download_queued = true;
+                self.check_engine(ctx);
+            }
+        }
+    }
+
+    /// Update on the card. A hand-chosen engine asks first, and the question shows its path.
+    fn press_engine_update(&mut self, ctx: &egui::Context) {
+        if self.options_locked() {
+            return;
+        }
+        match &self.engine_update {
+            EngineUpdate::Available(found) if self.hand_chosen_engine() => {
+                let found = found.clone();
+                self.engine_update = EngineUpdate::Confirm(found);
+            }
+            EngineUpdate::Available(found) | EngineUpdate::Confirm(found) => {
+                let found = found.clone();
+                self.begin_engine_download(ctx, found);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl eframe::App for App {
     /// Runs while the window is hidden too: the run's events, and the tray.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.engine_logic(ctx);
         self.tray_logic(ctx);
     }
 
@@ -527,6 +827,8 @@ impl App {
 {m}"),
             None => status.clone(),
         };
+        let no_engine = matches!(plan, Err(PlanProblem::NoVictory(_)));
+        let no_game = matches!(plan, Err(PlanProblem::NoGame));
         // As wide as the scene allows (the log needs the room), up to a readable width.
         let top = Rect::from_min_max(scene.min, pos2(scene.min.x + scene.width().min(1200.0), scene.max.y - num("size", "playHeight") - 40.0));
         ui.scope_builder(UiBuilder::new().max_rect(top).layout(Layout::top_down(egui::Align::Min)), |ui| {
@@ -537,17 +839,22 @@ impl App {
                 self.prep_panel(ui);
             } else if self.logs_open {
                 self.logs_panel(ui);
-            } else if !status.is_empty() {
-                theme::panel().inner_margin(14.0).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let row = ui.horizontal(|ui| {
-                        theme::dot(ui, dot);
-                        ui.add(egui::Label::new(theme::small(&status, "textSoft")).wrap());
+            } else {
+                self.engine_card(ui);
+                self.engine_update_card(ui, ctx);
+                // No engine: the engine card already says so, and offers to choose one.
+                if !status.is_empty() && !no_engine {
+                    theme::panel().inner_margin(14.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let row = ui.horizontal(|ui| {
+                            theme::dot(ui, dot);
+                            ui.add(egui::Label::new(theme::small(&status, "textSoft")).wrap());
+                        });
+                        if let Some(m) = missing {
+                            row.response.on_hover_text(m);
+                        }
                     });
-                    if let Some(m) = missing {
-                        row.response.on_hover_text(m);
-                    }
-                });
+                }
             }
         });
 
@@ -556,11 +863,9 @@ impl App {
             let size = vec2(num("size", "playWidth"), num("size", "playHeight"));
             let font = FontId::new(theme::type_size("play"), FontFamily::Name("display".into()));
             // Without a game folder the same button chooses it, then it is Play.
-            let no_game = matches!(plan, Err(PlanProblem::NoGame));
-            // Without the engine (its own victory.exe, released apart) the button chooses it.
-            let no_engine = matches!(plan, Err(PlanProblem::NoVictory(_)));
+            // Without the engine it downloads the published one (choosing a file stays on the card).
             let text = if no_engine {
-                self.t("play.choose_engine")
+                self.t("engine.download")
             } else if no_game {
                 self.t("play.choose_game")
             } else {
@@ -568,7 +873,8 @@ impl App {
             }
             .to_uppercase();
             let busy = self.prep.as_ref().is_some_and(|p| !p.finished);
-            let on = !busy && (plan.is_ok() || no_game || no_engine);
+            let fetching = matches!(self.engine_update, EngineUpdate::Downloading { .. } | EngineUpdate::Fetched { .. });
+            let on = !busy && !fetching && (plan.is_ok() || no_game || no_engine);
             let button = theme::gradient_button(ui, &text, size, font, true, true, on);
             // Off, the mouse over it says why.
             let button = if on {
@@ -579,10 +885,7 @@ impl App {
             };
             if button.clicked() {
                 if no_engine {
-                    if let Some(exe) = rfd::FileDialog::new().set_title(self.t("engine.title")).add_filter("victory.exe", &["exe"]).pick_file() {
-                        self.config.victory_exe = Some(exe.display().to_string());
-                        self.save();
-                    }
+                    self.queue_engine_download(ctx);
                 } else if no_game {
                     if let Some(dir) = rfd::FileDialog::new().set_title(self.t("game.choose")).pick_folder() {
                         self.pick_game(dir);
@@ -651,6 +954,7 @@ impl App {
                 let r = ui.add_enabled_ui(!checking, |ui| theme::outline_button(ui, &self.t("panel.check_updates"), Some(half), false)).inner;
                 if r.clicked() {
                     self.check_updates(ctx);
+                    self.check_engine(ctx);
                 }
             });
             if theme::outline_button(ui, &self.t("panel.more"), Some(ui.available_width()), true).clicked() {
@@ -718,7 +1022,7 @@ impl App {
 
     /// The first section of the settings: the folder the game was extracted
     /// to, which has to hold the title's executable.
-    fn game_section(&mut self, ui: &mut egui::Ui) {
+    fn game_section(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let lang = self.language;
         let h = num("layout", "rowHeight");
         ui.vertical(|ui| {
@@ -762,27 +1066,45 @@ impl App {
                 let dir = self.config.saves_dir.as_ref().map(PathBuf::from).unwrap_or_else(default_saves_dir);
                 open_folder(&dir);
             }
-            // The engine: the one inside the launcher, or a victory.exe of its own
-            // release (the engine and the launcher can be released apart).
-            let (engine, ink) = match &self.config.victory_exe {
-                Some(exe) => (mask_user(exe), "textSoft"),
+            // The engine: its version and folder, then choosing another file,
+            // opening that folder, and asking whether a newer one is published.
+            let exe = self.engine_exe().filter(|p| p.is_file());
+            let (engine, ink) = match &exe {
+                Some(path) => (self.engine_setting_line(path), "textSoft"),
                 None => (text::get(lang, "engine.builtin"), "textMuted"),
             };
-            let (mut pick_engine, mut builtin) = (false, false);
-            setting_row(ui, h, 330.0, &self.t("engine.title"), &engine, ink, |ui| {
+            let (mut pick_engine, mut open_engine) = (false, false);
+            setting_row(ui, h, 420.0, &self.t("engine.title"), &engine, ink, |ui| {
                 pick_engine = theme::outline_button(ui, &text::get(lang, "engine.choose"), None, false).clicked();
+                if exe.is_some() {
+                    open_engine = theme::outline_button(ui, &text::get(lang, "logs.open_folder"), None, false).clicked();
+                }
+            });
+            if pick_engine
+                && let Some(path) = rfd::FileDialog::new().set_title(self.t("engine.title")).add_filter("victory.exe", &["exe"]).pick_file()
+            {
+                self.config.victory_exe = Some(path.display().to_string());
+                self.engine_watch = None;
+                self.save();
+            }
+            if open_engine && let Some(path) = &exe {
+                open_folder(path.parent().unwrap_or(path));
+            }
+            let (state, ink) = self.engine_update_state().unwrap_or_default();
+            let checking = matches!(self.engine_update, EngineUpdate::Checking(_) | EngineUpdate::Downloading { .. });
+            let (mut check_engine, mut builtin) = (false, false);
+            setting_row(ui, h, 520.0, &text::get(lang, "engine.check"), &state, if ink.is_empty() { "textMuted" } else { ink }, |ui| {
+                check_engine = ui.add_enabled_ui(!checking, |ui| theme::outline_button(ui, &text::get(lang, "engine.check"), None, false)).inner.clicked();
                 if self.config.victory_exe.is_some() {
                     builtin = theme::outline_button(ui, &text::get(lang, "engine.use_builtin"), None, false).clicked();
                 }
             });
-            if pick_engine
-                && let Some(exe) = rfd::FileDialog::new().set_title(self.t("engine.title")).add_filter("victory.exe", &["exe"]).pick_file()
-            {
-                self.config.victory_exe = Some(exe.display().to_string());
-                self.save();
+            if check_engine {
+                self.check_engine(ctx);
             }
             if builtin {
                 self.config.victory_exe = None;
+                self.engine_watch = None;
                 self.save();
             }
         });
@@ -862,6 +1184,129 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn engine_setting_line(&self, exe: &std::path::Path) -> String {
+        let version = if !self.engine_probed {
+            self.t("engine.version.reading")
+        } else {
+            self.engine_version.as_ref().map(|v| v.label()).unwrap_or_else(|| self.t("engine.version.unknown"))
+        };
+        let folder = exe.parent().unwrap_or(exe).display().to_string();
+        format!("{version}\n{}", mask_user(&folder))
+    }
+
+    fn engine_update_state(&self) -> Option<(String, &'static str)> {
+        let lang = self.language;
+        match &self.engine_update {
+            EngineUpdate::Checking(_) => Some((text::get(lang, "engine.update.checking"), "textMuted")),
+            EngineUpdate::UpToDate => Some((text::get(lang, "engine.update.none"), "textMuted")),
+            EngineUpdate::NoRelease => Some((text::get(lang, "update.no_release"), "textMuted")),
+            EngineUpdate::Failed(e) => Some((text::fill(lang, "engine.update.failed", &[e]), "gold")),
+            EngineUpdate::Available(f) | EngineUpdate::Confirm(f) => Some((self.engine_offer(f).0, "text")),
+            _ => None,
+        }
+    }
+
+    /// The sentence and the button for a published engine: a download when
+    /// none is installed, otherwise the same shape as the launcher's own card.
+    fn engine_offer(&self, found: &Found) -> (String, &'static str) {
+        let new = found.manifest.version.as_str();
+        if !self.engine_exe().is_some_and(|p| p.is_file()) {
+            (text::fill(self.language, "engine.download.offer", &[new]), "engine.download")
+        } else {
+            let old = self.engine_version.as_ref().map(|v| v.version.clone()).unwrap_or_else(|| self.t("engine.version.unknown"));
+            (text::fill(self.language, "engine.update.available", &[new, &old]), "engine.update.download")
+        }
+    }
+
+    /// The engine in use: version, folder (the user's own folder masked) and where it came from.
+    fn engine_card(&mut self, ui: &mut egui::Ui) {
+        let lang = self.language;
+        let exe = self.engine_exe().filter(|p| p.is_file());
+        let (body, ink) = match &exe {
+            Some(path) => {
+                let version = if !self.engine_probed {
+                    self.t("engine.version.reading")
+                } else {
+                    self.engine_version.as_ref().map(|v| v.label()).unwrap_or_else(|| self.t("engine.version.unknown"))
+                };
+                let from = match self.engine_origin(path) {
+                    update::EngineOrigin::Beside => "engine.from.beside",
+                    update::EngineOrigin::Chosen => "engine.from.chosen",
+                    update::EngineOrigin::Downloaded => "engine.from.downloaded",
+                };
+                let folder = mask_user(&path.parent().unwrap_or(path).display().to_string());
+                let where_ = text::fill(lang, "engine.where", &[&folder, &text::get(lang, from)]);
+                (format!("{version}\n{where_}"), "textSoft")
+            }
+            None => (self.t("build.missing_short"), "textSoft"),
+        };
+        let mut choose = false;
+        ui.add_space(8.0);
+        theme::panel().inner_margin(14.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::dot(ui, "gold");
+                ui.vertical(|ui| {
+                    ui.label(theme::label(&self.t("engine.title")));
+                    ui.add(egui::Label::new(theme::small(&body, ink)).wrap());
+                });
+                if exe.is_none() {
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        choose = theme::outline_button(ui, &text::get(lang, "play.choose_engine"), None, false).clicked();
+                    });
+                }
+            });
+        });
+        if choose
+            && let Some(path) = rfd::FileDialog::new().set_title(self.t("engine.title")).add_filter("victory.exe", &["exe"]).pick_file()
+        {
+            self.config.victory_exe = Some(path.display().to_string());
+            self.engine_watch = None;
+            self.save();
+        }
+    }
+
+    fn engine_update_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.engine_is_built_here() {
+            return;
+        }
+        let lang = self.language;
+        let (message, button) = match &self.engine_update {
+            EngineUpdate::Available(f) => {
+                let (message, key) = self.engine_offer(f);
+                (message, Some(key))
+            }
+            EngineUpdate::Confirm(_) => {
+                let path = self.engine_exe().map(|p| mask_user(&p.display().to_string())).unwrap_or_default();
+                (text::fill(lang, "engine.update.confirm", &[&path]), Some("engine.update.replace"))
+            }
+            EngineUpdate::Downloading { done, total, .. } => {
+                let pct = if *total == 0 { 0 } else { done.load(Ordering::Relaxed) * 100 / total };
+                (text::fill(lang, "engine.update.downloading", &[&pct.to_string()]), None)
+            }
+            EngineUpdate::Fetched { .. } => (self.t("engine.update.waiting"), None),
+            EngineUpdate::Failed(e) => (text::fill(lang, "engine.update.failed", &[e]), None),
+            _ => return,
+        };
+        ui.add_space(8.0);
+        let mut clicked = false;
+        theme::panel().inner_margin(14.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::dot(ui, "accent");
+                ui.add(egui::Label::new(theme::small(&message, "text")).wrap());
+                if let Some(key) = button {
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        clicked = ui.add_enabled_ui(!self.options_locked(), |ui| theme::outline_button(ui, &text::get(lang, key), None, false)).inner.clicked();
+                    });
+                }
+            });
+        });
+        if clicked {
+            self.press_engine_update(ctx);
         }
     }
 
@@ -1181,7 +1626,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = num("layout", "sectionGap");
                     // One section under the other: language and updates at the top, then the game's folder.
                     app.advanced_section(ui, ctx);
-                    app.game_section(ui);
+                    app.game_section(ui, ctx);
                     for g in options::GROUPS {
                         app.group_section(ui, g);
                     }
