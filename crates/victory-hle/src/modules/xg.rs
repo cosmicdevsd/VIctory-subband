@@ -120,6 +120,11 @@ fn create_texture_computer(desc: *const ResourceDesc, out: *mut This, gdk_layout
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    // The enum includes 4 KiB render XOR, but Scarlett's texture computer
+    // refuses it even for a single-sample color texture with no bind flags.
+    if gdk_layout && desc.layout == SWIZZLED | Swizzle::SW_4KB_R_X.0 {
+        return E_INVALIDARG;
+    }
     let Some(texture) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
@@ -720,6 +725,20 @@ mod tests {
         for (m, position) in l.plane[0].mips.iter().zip([64, 131072, 32, 65536, 16]) {
             assert_eq!((m.size, m.slice_size, m.offset, m.tail_position), (TILE, TILE, 0, position));
         }
+    }
+
+    #[test]
+    fn scarlett_rejects_the_4kb_render_xor_layout() {
+        let mut d = desc(257, 129, 1, 28, 0x117);
+        d.depth_or_array = 2;
+        let mut c = std::ptr::null_mut();
+        for flags in [0, ALLOW_RENDER_TARGET] {
+            d.flags = flags;
+            assert_eq!(create_texture_computer(&d, &mut c, true), E_INVALIDARG);
+            assert!(c.is_null());
+        }
+        d.layout = 0x11b;
+        assert_eq!(gdk_layout(&d).planes, 1);
     }
 
     /// Element offsets: linear rows of 1 KiB (128 elements), 0 outside.
