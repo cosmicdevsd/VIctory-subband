@@ -191,7 +191,7 @@ pub struct MipOut {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct PlaneOut {
     /// 1 data, 7 depth, 8 stencil (metadata planes are not made).
     pub usage: u32,
@@ -206,7 +206,7 @@ pub struct PlaneOut {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct LayoutOut {
     pub size: u64,
     pub alignment: u64,
@@ -610,6 +610,9 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(all(windows, any(debug_assertions, feature = "diagnostics", test)))]
 pub(crate) mod native;
+
+#[cfg(all(windows, test))]
+mod compare;
 
 #[cfg(test)]
 mod tests {
