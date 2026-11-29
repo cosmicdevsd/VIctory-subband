@@ -84,6 +84,8 @@ on 26 Nov, before the latest gains): <https://youtu.be/HI7cEpJPhP4>
 | `-RayTracing` | the title's own ray-traced indirect light (lit interiors), about a third slower; run `victory shaders` without `VICTORY_RT_MISS` first, the shaders are another translation |
 | `-MouseKeyboard` | mouse and keyboard drive the pad (WASD, the mouse for the camera); keys in `%LOCALAPPDATA%\victory\bindings.ini`, copied from the repository's `bindings.ini` the first time |
 
+With `-MouseKeyboard` (or `-More @{VICTORY_KEY_PROMPTS='1'}`) the game's prompts show keyboard keys instead of pad buttons.
+
 Any setting can be changed for one run with `-More @{VICTORY_THIN='0'}`.
 
 ### What is in this repository
