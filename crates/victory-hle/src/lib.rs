@@ -23,6 +23,7 @@ pub mod runtime;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
+pub use victory_gpu::frame::protected_interval_us;
 #[cfg(windows)]
 pub use victory_gpu::set_title_dir;
 #[cfg(windows)]

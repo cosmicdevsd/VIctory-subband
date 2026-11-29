@@ -23,6 +23,8 @@
 use anyhow::{Result, bail};
 use victory_loader::{CodeWrite, LoadedImage};
 
+pub(crate) mod frame_timing;
+
 /// Locates the picker by its conditional selection between the title's
 /// upscaler and FidelityFX. The call and global addresses may vary.
 const PICKER: &str = "48 83 EC 28 80 3D ?? ?? ?? ?? 00 75 09 83 3D ?? ?? ?? ?? 00 74 28 \

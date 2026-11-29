@@ -53,6 +53,9 @@ function Invoke-PlayScriptStatements {
         if ($s -is [System.Management.Automation.Language.IfStatementAst]) {
             $taken = $false
             foreach ($clause in $s.Clauses) {
+                # The launcher passes its frame timing through -More. It
+                # never binds -Fps, so this optional branch stays off.
+                if ($clause.Item1.Extent.Text -ceq '$PSBoundParameters.ContainsKey(''Fps'')') { continue }
                 $condition = $clause.Item1.GetPureExpression()
                 if (($condition -isnot [System.Management.Automation.Language.VariableExpressionAst]) -or
                     (-not $Switches.ContainsKey($condition.VariablePath.UserPath))) {
@@ -83,7 +86,7 @@ function Get-PlayScriptSettings {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile((Get-PlayScriptPath), [ref]$tokens, [ref]$errors)
     if ($errors.Count -gt 0) { throw "scripts/play.ps1 does not parse: $($errors[0].Message)" }
     $settings = [ordered]@{}
-    $switches = @{ RayTracing = [bool]$RayTracing; Safe = [bool]$Safe }
+    $switches = @{ RayTracing = [bool]$RayTracing; Safe = [bool]$Safe; MouseKeyboard = $false }
     Invoke-PlayScriptStatements -Statements $ast.EndBlock.Statements -Switches $switches -Settings $settings
     if ($settings.Count -eq 0) { throw 'scripts/play.ps1: no $settings found' }
     return $settings

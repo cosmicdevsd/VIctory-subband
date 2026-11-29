@@ -609,6 +609,8 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         let options = abi::ReflexOptions {
             base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
             mode,
+            // The title's flip wait applies the rendered-frame limit.
+            // Reflex must not add another limiter to the generated output.
             frame_limit_us: 0,
             use_markers_to_optimize: false,
             virtual_key: 0,
@@ -1115,13 +1117,16 @@ pub(crate) fn present_begins(planes: Planes<'_>) -> Presenting {
     Presenting { index }
 }
 
-/// Right after our swap chain's Present returned.
-pub(crate) fn present_ends(presenting: Presenting) {
+/// Right after our swap chain's Present returned. Returns the number of
+/// frames shown for this one rendered frame, including generated frames.
+pub(crate) fn present_ends(presenting: Presenting, accepted: bool) -> u64 {
     if reflex_marking() {
         reflex_present_ends(presenting.index);
     }
     if framegen_presenting() {
-        framegen_after();
+        framegen_after(accepted)
+    } else {
+        u64::from(accepted)
     }
 }
 
@@ -1205,6 +1210,16 @@ fn framegen_before(index: u32, planes: &Planes<'_>) {
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
+            .filter(|n| {
+                if crate::frame::bink_playing() {
+                    // A movie can follow the last 3D upscaling without using
+                    // it. Do not carry that upscaling into the next scene.
+                    PRESENTED_ID.store(n.id, Relaxed);
+                    false
+                } else {
+                    true
+                }
+            })
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1389,25 +1404,23 @@ unsafe extern "C" fn present_error(error: *const i32) {
 }
 
 /// After the present: what frame generation reports.
-fn framegen_after() {
-    if !FG_ON_NOW.load(Relaxed) {
-        FG_COUNTS[FG_SHOWN].fetch_add(1, Relaxed);
-        FG_COUNTS[FG_SHOWN_CAPTION].fetch_add(1, Relaxed);
-        return;
-    }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
-        return;
-    };
+fn framegen_after(accepted: bool) -> u64 {
+    let shown = if FG_ON_NOW.load(Relaxed) { framegen_shown() } else { None };
+    let shown = if accepted { shown.unwrap_or(1) } else { 0 };
+    FG_COUNTS[FG_SHOWN].fetch_add(shown, Relaxed);
+    FG_COUNTS[FG_SHOWN_CAPTION].fetch_add(shown, Relaxed);
+    shown
+}
+
+fn framegen_shown() -> Option<u64> {
+    let get_state = FUNCTIONS.get().and_then(|f| f.dlssg_get_state)?;
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options (no estimate asked).
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
-        return;
+        return None;
     }
-    let shown = u64::from(state.num_frames_actually_presented);
-    FG_COUNTS[FG_SHOWN].fetch_add(shown, Relaxed);
-    FG_COUNTS[FG_SHOWN_CAPTION].fetch_add(shown, Relaxed);
     if FG_STATUS.swap(state.status, Relaxed) != state.status {
         tracing::warn!(
             status = format_args!("{:#x}", state.status),
@@ -1415,6 +1428,7 @@ fn framegen_after() {
             "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
+    Some(u64::from(state.num_frames_actually_presented))
 }
 
 /// Our swap chain's buffers are about to be made again: frame generation is

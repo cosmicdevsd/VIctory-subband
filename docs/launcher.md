@@ -48,7 +48,7 @@ is shown disabled and never sent.
 | `frame_generation` | toggle | off | `VICTORY_FRAMEGEN=1`; needs `image=dlss` (turning it on sets it; `image=native` turns it off) | no |
 | `reflex` | toggle | off | `VICTORY_REFLEX=on` | no |
 | `ray_tracing` | toggle | off | on: `play.ps1 -RayTracing` (`VICTORY_BVH_BUILDER=1`); off: `VICTORY_RT_MISS=1`, as `play.ps1` does | yes |
-| `frame_rate` | choice | `30` | `30`: nothing (the game's own cap); `60`: `VICTORY_FRAME_INTERVAL_US=16667`; `120`: `8333`; `uncapped`: `1000` | yes |
+| `frame_rate` | choice | `30` | `30` uses the game's own cap. The other choices set `VICTORY_FRAME_TIMING=1` and `VICTORY_FRAME_INTERVAL_US` to `16667` for 60, `8333` for 120, or `0` for uncapped. The cap is on rendered frames. | yes |
 | `performance_panel` | toggle | on | `VICTORY_PANEL=1`; off: `VICTORY_PANEL=0`. The engine draws its numbers in the corner; F3 hides them while the game is open | yes |
 | `light_day_night` | toggle | on | `VICTORY_AMBIENT_DAY=0.5:2`, `VICTORY_AMBIENT_CONTRAST=4:8`, `VICTORY_AMBIENT_CUT=3`, `VICTORY_AMBIENT_AIR_SOFT=1`, `VICTORY_AMBIENT_EDGE=4` | no (the ambient switches are not merged yet) |
 | `water_light` | toggle | on | off: `VICTORY_WATER_LIGHT=0` (read on cards of 32-lane waves) | yes |
