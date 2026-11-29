@@ -291,8 +291,9 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize, gdk_layout: bool) -> MipOu
             } else {
                 out.swizzle = tail_swizzle(l.desc.swizzle);
             }
-            if l.thick {
+            if l.thick || (gdk_layout && three_d) {
                 // A 3D tail mip is placed by position, not by offset.
+                // Even thin layouts describe its full tile as one slice.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
                 out.tail_position = t.x | t.y << 11;
             } else {
@@ -704,6 +705,20 @@ mod tests {
             let l = gdk_layout(&ResourceDesc { layout, ..d });
             assert_eq!(l.plane[0].mips[0].bank_rotation, [0, 0]);
             assert_eq!(l.plane[0].mips[8].bank_rotation, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn thin_volume_tails_report_a_tile_and_a_position() {
+        let d = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array: 11,
+            ..desc(31, 19, 5, 28, 0x11b)
+        };
+        let l = gdk_layout(&d);
+        assert_eq!((l.size, l.plane[0].slice_size, l.plane[0].tail_mips), (11 * TILE, TILE, 5));
+        for (m, position) in l.plane[0].mips.iter().zip([64, 131072, 32, 65536, 16]) {
+            assert_eq!((m.size, m.slice_size, m.offset, m.tail_position), (TILE, TILE, 0, position));
         }
     }
 
