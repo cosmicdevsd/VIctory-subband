@@ -123,6 +123,7 @@ pub struct Computer {
     /// Made from a reserved layout (2 or 3 in the layout field).
     reserved: bool,
     texture: Texture,
+    gdk_layout: bool,
 }
 
 type This = *mut Computer;
@@ -147,10 +148,25 @@ pub extern "system" fn XGCreateTextureComputer(
     desc: *const ResourceDesc,
     out: *mut This,
 ) -> HRESULT {
+    // The title can test the layout fields checked against the Scarlett GDK
+    // independently of using the installed library for the entire API.
+    static GDK_LAYOUT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let gdk_layout = *GDK_LAYOUT.get_or_init(|| {
+        std::env::var_os("VICTORY_XG_GDK_LAYOUT").is_some_and(|v| v == "1")
+    });
+    create_texture_computer(desc, out, gdk_layout)
+}
+
+fn create_texture_computer(desc: *const ResourceDesc, out: *mut This, gdk_layout: bool) -> HRESULT {
     // SAFETY: the title passes a description and room for a pointer.
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
+    // The enum includes 4 KiB render XOR, but Scarlett's texture computer
+    // refuses it even for a single-sample color texture with no bind flags.
+    if gdk_layout && desc.layout == SWIZZLED | Swizzle::SW_4KB_R_X.0 {
+        return E_INVALIDARG;
+    }
     let Some((texture, field)) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
@@ -188,6 +204,7 @@ pub extern "system" fn XGCreateTextureComputer(
         mips,
         reserved: field.reserved(),
         texture,
+        gdk_layout,
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(computer)) };
@@ -246,7 +263,7 @@ pub struct MipOut {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct PlaneOut {
     /// 1 data, 7 depth, 8 stencil (metadata planes are not made).
     pub usage: u32,
@@ -261,7 +278,7 @@ pub struct PlaneOut {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 pub struct LayoutOut {
     pub size: u64,
     pub alignment: u64,
@@ -285,7 +302,7 @@ fn tail_swizzle(swizzle: Swizzle) -> u32 {
     }
 }
 
-fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
+fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize, gdk_layout: bool) -> MipOut {
     let m = &l.mips[i];
     let bpe = u64::from(l.desc.element_bytes);
     let block = l.desc.block;
@@ -302,6 +319,17 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         slice_depth: l.block[2],
         ..MipOut::default()
     };
+    if gdk_layout
+        && matches!(
+            l.desc.swizzle,
+            Swizzle::SW_64KB_Z_X | Swizzle::SW_64KB_S_X
+                | Swizzle::SW_64KB_D_X | Swizzle::SW_64KB_R_X
+        )
+    {
+        // Scarlett's 64 KiB XOR modes rotate by one bank bit per slice.
+        // Smaller blocks and the 64 KiB _T modes leave these fields empty.
+        out.bank_rotation = [32 << 10; 2];
+    }
     let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
     let depth = u64::from(if three_d { m.depth_pitch } else { 1 });
     match m.tail {
@@ -315,9 +343,17 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
-            if l.thick {
+            // On Scarlett the tail still uses the resource's mode. Its
+            // coordinates are reported even when a 2D tail has a byte offset.
+            if gdk_layout {
+                out.swizzle = l.desc.swizzle.0;
+                out.tail_position = t.x | t.y << 11;
+            } else {
+                out.swizzle = tail_swizzle(l.desc.swizzle);
+            }
+            if l.thick || (gdk_layout && three_d) {
                 // A 3D tail mip is placed by position, not by offset.
+                // Even thin layouts describe its full tile as one slice.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
                 out.tail_position = t.x | t.y << 11;
             } else {
@@ -379,7 +415,7 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
         plane.standard_mips = l.first_tail_mip;
         plane.tail_mips = c.mips - l.first_tail_mip;
         for (i, mip) in plane.mips.iter_mut().take(l.mips.len()).enumerate() {
-            *mip = mip_out(&c.desc, l, i);
+            *mip = mip_out(&c.desc, l, i, c.gdk_layout);
         }
     }
     S_OK
@@ -645,7 +681,7 @@ extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
     if mip as usize >= p.layout.mips.len() {
         return 0;
     }
-    p.offset + mip_out(&c.desc, &p.layout, mip as usize).offset
+    p.offset + mip_out(&c.desc, &p.layout, mip as usize, c.gdk_layout).offset
 }
 
 /// Slot 0x60: whether the texture was made from a reserved layout.
@@ -693,6 +729,12 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+#[cfg(all(windows, any(debug_assertions, feature = "diagnostics", test)))]
+pub(crate) mod native;
+
+#[cfg(all(windows, test))]
+mod compare;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +765,65 @@ mod tests {
         let mut c = std::ptr::null_mut();
         assert_eq!(XGCreateTextureComputer(d, &mut c), S_OK);
         c
+    }
+
+    fn gdk_layout(d: &ResourceDesc) -> LayoutOut {
+        let mut c = std::ptr::null_mut();
+        assert_eq!(create_texture_computer(d, &mut c, true), S_OK);
+        let mut out = LayoutOut::default();
+        let hr = slot::<extern "system" fn(This, *mut LayoutOut) -> HRESULT>(c, 2)(c, &mut out);
+        release(c);
+        assert_eq!(hr, S_OK);
+        out
+    }
+
+    #[test]
+    fn an_odd_2d_tail_reports_both_its_mode_and_coordinates() {
+        let d = desc(257, 129, 9, 61, 0x105);
+        let l = gdk_layout(&d);
+        let m = &l.plane[0].mips[4];
+        assert_eq!((m.in_tail, m.swizzle, m.offset, m.tail_position), (1, 5, 2048, 32));
+    }
+
+    #[test]
+    fn scarlett_64kb_xor_mips_report_bank_rotation() {
+        let d = desc(257, 129, 9, 61, 0x119);
+        let l = gdk_layout(&d);
+        assert_eq!(l.plane[0].mips[0].bank_rotation, [32768, 32768]);
+        assert_eq!(l.plane[0].mips[8].bank_rotation, [32768, 32768]);
+        for layout in [0x111, 0x115] {
+            let l = gdk_layout(&ResourceDesc { layout, ..d });
+            assert_eq!(l.plane[0].mips[0].bank_rotation, [0, 0]);
+            assert_eq!(l.plane[0].mips[8].bank_rotation, [0, 0]);
+        }
+    }
+
+    #[test]
+    fn thin_volume_tails_report_a_tile_and_a_position() {
+        let d = ResourceDesc {
+            dimension: TEXTURE_3D,
+            depth_or_array: 11,
+            ..desc(31, 19, 5, 28, 0x11b)
+        };
+        let l = gdk_layout(&d);
+        assert_eq!((l.size, l.plane[0].slice_size, l.plane[0].tail_mips), (11 * TILE, TILE, 5));
+        for (m, position) in l.plane[0].mips.iter().zip([64, 131072, 32, 65536, 16]) {
+            assert_eq!((m.size, m.slice_size, m.offset, m.tail_position), (TILE, TILE, 0, position));
+        }
+    }
+
+    #[test]
+    fn scarlett_rejects_the_4kb_render_xor_layout() {
+        let mut d = desc(257, 129, 1, 28, 0x117);
+        d.depth_or_array = 2;
+        let mut c = std::ptr::null_mut();
+        for flags in [0, ALLOW_RENDER_TARGET] {
+            d.flags = flags;
+            assert_eq!(create_texture_computer(&d, &mut c, true), E_INVALIDARG);
+            assert!(c.is_null());
+        }
+        d.layout = 0x11b;
+        assert_eq!(gdk_layout(&d).planes, 1);
     }
 
     /// Element offsets: linear rows of 1 KiB (128 elements), 0 outside.
