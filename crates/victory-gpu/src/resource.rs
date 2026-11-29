@@ -2171,16 +2171,29 @@ pub(crate) fn targets_room_kept() -> u64 {
 
 /// The most kept for targets in all, and whether it was set by hand:
 /// `VICTORY_CARD_ROOM_FOR_TARGETS_MB=<n>` keeps that many in all (0: none),
-/// as the fixed rule did; without it, 3,072 MB at most ([`targets_rule`]).
+/// as the fixed rule did; without it, at most what the console keeps
+/// ([`targets_most_for`], [`targets_rule`]).
 #[cfg(windows)]
 fn targets_most() -> (u64, bool) {
     static MOST: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        match std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(mb) => (mb.min(8192) << 20, true),
-            None => (3072 << 20, false),
-        }
+        let by_hand = std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        targets_most_for(by_hand, crate::console::current())
     })
+}
+
+/// [`targets_most`] from the megabytes set by hand, if any, and the console:
+/// 3,072 MB at most, 1,536 on the Series S. Its targets held 0.8 to 1.45 GB,
+/// never half of 3,072, and before the world's targets are known the most is
+/// kept whole: new textures waited for room (12 GB card, 2026-11-28: 1.6 to
+/// 2.2 GB kept; trustno1-coder/VIctory-NVIDIA#1911). 1,536 MB is about what
+/// they take; the measured rule still applies below it.
+pub(crate) fn targets_most_for(by_hand: Option<u64>, console: crate::console::Console) -> (u64, bool) {
+    match (by_hand, console) {
+        (Some(mb), _) => (mb.min(8192) << 20, true),
+        (None, crate::console::Console::SeriesS) => (1536 << 20, false),
+        (None, crate::console::Console::SeriesX) => (3072 << 20, false),
+    }
 }
 
 /// The most bytes the textures the host writes held at once, since the
@@ -2247,7 +2260,7 @@ fn targets_known() -> bool {
 pub(crate) enum TargetsBy {
     /// `VICTORY_CARD_ROOM_FOR_TARGETS_MB`: that many in all.
     Hand,
-    /// Before the world's targets are known: the most (3,072 MB in all).
+    /// Before the world's targets are known: the most ([`targets_most`]).
     Unknown,
     /// Their peak, a margin and what overruns of the budget added.
     Measured,
@@ -4172,6 +4185,21 @@ mod tests {
         // By hand: that many in all, known or not; 0 keeps none.
         assert_eq!(targets_rule(1600 * MB, true, 1400 * MB, 1445 * MB, true, 256 * MB), (200 * MB, TargetsBy::Hand));
         assert_eq!(targets_rule(0, true, 1400 * MB, 1445 * MB, false, 0).0, 0);
+    }
+
+    #[test]
+    fn the_series_s_keeps_half_the_room_for_targets() {
+        use crate::console::Console;
+        const MB: u64 = 1 << 20;
+        assert_eq!(targets_most_for(None, Console::SeriesX), (3072 * MB, false));
+        assert_eq!(targets_most_for(None, Console::SeriesS), (1536 * MB, false));
+        // The switch wins on either console.
+        assert_eq!(targets_most_for(Some(2048), Console::SeriesS), (2048 * MB, true));
+        assert_eq!(targets_most_for(Some(0), Console::SeriesX), (0, true));
+        // The measured rule still applies below the Series S's most.
+        let (most, fixed) = targets_most_for(None, Console::SeriesS);
+        assert_eq!(targets_rule(most, fixed, 900 * MB, 1000 * MB, true, 0).0, (1000 + 384 - 900) * MB);
+        assert_eq!(targets_rule(most, fixed, 1400 * MB, 1445 * MB, true, 0).0, (1536 - 1400) * MB);
     }
 
     /// A block of textures is made only while the card's whole use, with

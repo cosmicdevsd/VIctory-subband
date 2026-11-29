@@ -1194,7 +1194,8 @@ void gather(uint3 at : SV_DispatchThreadID) {
 RWTexture3D<float3> scattered : register(u0);
 // No more than a multiple of the light around: of the room as the last
 // seconds showed it, and of the surface seen in this direction (towards a
-// window the air outside may be as bright as the sky is).
+// window the air outside may be as bright as the sky is). Near the camera,
+// no more than the surface seen in that direction.
 [RootSignature(RS)]
 [numthreads(8, 8, 2)]
 void clear_air(uint3 at : SV_DispatchThreadID) {
@@ -1219,8 +1220,15 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
             seen_there += b * float3(points[at1].w, points[at1 + 1].w, points[at1 + 2].w);
         }
     }
+    // Near the camera no more than the surface seen there either: the room's
+    // mean is raised by a menu's text, a lamp or the outdoors of the last
+    // seconds, and the probes' sky light filled dark interiors with a milky
+    // green veil (trustno1-coder/VIctory-NVIDIA#1395). Towards a bright window it
+    // goes from the room's light to the window's as `far` grows.
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float near_luma = min(max(dot(cells[CELLS].rgb, LUMA), 0.0), seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(near_luma, seen_luma, far);
     // The light the key adds to surfaces does not raise what the air may
     // scatter: the bound stays where it was before (the slow mean includes
     // the added light, so it is taken back out by the gain).
@@ -2092,6 +2100,31 @@ mod tests {
         // Walking down the prison's corridor into the common room
         // (log-average 0.06-0.09 against 0.05-0.07): not.
         assert!(!is_cut(log(0.09), log(0.05), cut));
+    }
+
+    /// `clear_air`'s bound before the key's gain (`air * lerp(near, seen,
+    /// far)`), from the light of the room's mean and of the surface seen in
+    /// that direction, both as luminance.
+    fn air_cap(air: f32, mean: f32, seen: f32, far: f32) -> f32 {
+        let near = mean.max(0.0).min(seen.max(0.0));
+        air * (near + (seen.max(0.0) - near) * far)
+    }
+
+    /// Near the camera the air is no brighter than the surface seen there,
+    /// however bright the room's mean (trustno1-coder/VIctory-NVIDIA#1395: a
+    /// menu's text or a lamp raised it, and dark interiors got a milky veil);
+    /// towards a bright window the bound goes from the room's to the
+    /// window's.
+    #[test]
+    fn the_near_air_is_bound_by_the_surface_seen() {
+        // A white menu over a dark wall: the wall's light, near and far.
+        assert!((air_cap(1.5, 0.8, 0.01, 0.0) - 0.015).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.8, 0.01, 1.0) - 0.015).abs() < 1e-6);
+        // A dark room looking out of a bright window: the room's light near,
+        // the window's far.
+        assert!((air_cap(1.5, 0.03, 2.0, 0.0) - 0.045).abs() < 1e-6);
+        assert!((air_cap(1.5, 0.03, 2.0, 1.0) - 3.0).abs() < 1e-6);
+        assert!(air_cap(1.5, 0.03, 2.0, 0.5) < air_cap(1.5, 0.03, 2.0, 1.0));
     }
 
     #[test]
