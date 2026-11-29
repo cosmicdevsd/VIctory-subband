@@ -42,6 +42,8 @@ mod book;
 #[cfg(windows)]
 mod dxc;
 #[cfg(windows)]
+mod external;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;
@@ -87,6 +89,7 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 pub mod stall;
+pub mod streamline;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;

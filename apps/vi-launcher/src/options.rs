@@ -314,10 +314,16 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_values_are_never_used() {
+    fn dlss_quality_is_sent_and_frame_generation_is_not() {
         let mut saved = Map::new();
         saved.insert("image".into(), Value::String("dlss".into()));
-        assert!(!run(&saved, &[], "").env.contains_key("VICTORY_DLSS"));
+        let env = run(&saved, &[], "").env;
+        assert_eq!(env["VICTORY_DLSS"], "quality");
+        assert!(!env.contains_key("VICTORY_UPSCALER"), "the title's own upscaler would leave DLSS nothing to take");
+        assert!(!env.contains_key("VICTORY_FRAMEGEN"));
+        // Frame generation's toggle is still not offered: a saved "on" is not sent.
+        saved.insert("frame_generation".into(), Value::Bool(true));
+        assert!(!run(&saved, &[], "").env.contains_key("VICTORY_FRAMEGEN"));
     }
 
     #[test]
