@@ -70,6 +70,9 @@ thread_local! {
     /// [`note_empty`] (0 unless `VICTORY_EMPTY_VIEW_LOG=1`).
     static PROGRAM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// While a stage's tables are walked: whether that stage is a pixel
+    /// program of the title's interface (`Shader::interface`).
+    static INTERFACE_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// While a stage's tables are walked: whether that stage is a pixel
     /// program of the characters' G-buffer pass (`Shader::peds`).
     #[cfg(feature = "diagnostics")]
     static PED_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1793,6 +1796,7 @@ impl State {
             if crate::descriptor::host::empty_view_log() {
                 PROGRAM.set(u64::from_str_radix(&stage.shader.hash, 16).unwrap_or(0));
             }
+            INTERFACE_STAGE.set(stage.shader.interface);
             #[cfg(feature = "diagnostics")]
             PED_STAGE.set(stage.shader.peds);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
@@ -1806,6 +1810,7 @@ impl State {
                 compute,
             );
             STORES.set(true);
+            INTERFACE_STAGE.set(false);
             #[cfg(feature = "diagnostics")]
             PED_STAGE.set(false);
             if stage.shader.lut == Some(crate::lutwatch::Role::ToneMap) && crate::lutwatch::probing() {
@@ -5303,6 +5308,10 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // every frame are never written in it) are saved too.
             #[cfg(feature = "diagnostics")]
             crate::capture::note_read_depth(*resource as This);
+            // What the interface samples (the texture mods' dump).
+            if INTERFACE_STAGE.get() {
+                crate::texmod::note_interface(*resource as This);
+            }
             // What a character's G-buffer draw samples (the guard's arm
             // that shows a normal map's blue).
             #[cfg(feature = "diagnostics")]
