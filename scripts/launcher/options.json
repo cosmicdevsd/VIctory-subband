@@ -74,7 +74,8 @@
           "VICTORY_CODE_TABLE_TRIM": "1", "VICTORY_WAVE_GROUP_COUNTER": "1", "VICTORY_TEXTURE_XOR": "1",
           "VICTORY_POOL_SMALL": "1", "VICTORY_SHRINK_FAR": "1", "VICTORY_TEXTURE_REFRESH_BUDGET": "1",
           "VICTORY_PARTIAL_WRITTEN": "1", "VICTORY_HOST_TEXTURE_SWEEP": "1", "VICTORY_HOLD_UNTIL_READY": "1",
-          "VICTORY_POOL_GAPS_PERCENT": "25", "VICTORY_POOL_TRIM": "1" } } }
+          "VICTORY_POOL_GAPS_PERCENT": "25", "VICTORY_POOL_TRIM": "1",
+          "VICTORY_COMPOSE_SIZE": "1920x1080", "VICTORY_RENDER_SCALE": "0.5" } } }
       ]
     },
     {
@@ -86,7 +87,8 @@
       "default": "native",
       "values": [
         { "value": "native", "effect": {} },
-        { "value": "dlss", "effect": { "env": { "VICTORY_DLSS": "quality", "VICTORY_UPSCALER": "" } } }
+        { "value": "dlss", "effect": { "env": { "VICTORY_DLSS": "quality", "VICTORY_UPSCALER": "",
+          "VICTORY_COMPOSE_SIZE": "", "VICTORY_RENDER_SCALE": "" } } }
       ]
     },
     {
