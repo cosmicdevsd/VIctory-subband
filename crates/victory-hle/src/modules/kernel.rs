@@ -160,6 +160,11 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
+    #[cfg(all(windows, any(debug_assertions, feature = "diagnostics", test)))]
+    if let Some(library) = m.dlls.first().and_then(|dll| super::xg::native::library(dll)) {
+        // SAFETY: the title supplies a NUL-terminated name or a 16-bit ordinal.
+        return unsafe { library.proc(name) }.map_or(std::ptr::null_mut(), |f| f as *mut c_void);
+    }
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
         tracing::warn!(

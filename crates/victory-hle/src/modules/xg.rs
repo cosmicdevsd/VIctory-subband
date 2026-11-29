@@ -608,6 +608,9 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+#[cfg(all(windows, any(debug_assertions, feature = "diagnostics", test)))]
+pub(crate) mod native;
+
 #[cfg(test)]
 mod tests {
     use super::*;

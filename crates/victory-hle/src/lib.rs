@@ -8,8 +8,9 @@
 //! | console-only system APIs | `xgameruntime.dll`, `xmem.dll`, `d3d12_xs.dll` | implemented here, in [`modules`] |
 //! | anything else | | an unimplemented-import stub from the loader |
 //!
-//! Resolution order for every import: an implementation in [`modules`],
-//! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+//! Resolution order: an implementation in [`modules`], then the host if
+//! [`HostPolicy`] allows that DLL, then `Missing`. Developer builds can
+//! explicitly replace XG with a local Scarlett GDK DLL via `VICTORY_XG_DLL`.
 
 mod host;
 mod image_watch;
@@ -56,6 +57,16 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        #[cfg(all(windows, any(debug_assertions, feature = "diagnostics", test)))]
+        if let Some(library) = modules::xg::native::library(dll) {
+            return match library.resolve(symbol) {
+                Some(address) => Resolution::Found {
+                    address,
+                    provenance: Provenance::Host,
+                },
+                None => Resolution::Missing,
+            };
+        }
         // Ordinal imports look up `#n`.
         if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
             return Resolution::Found {
