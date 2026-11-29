@@ -167,6 +167,18 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, false)
+}
+
+/// The translation of a pixel shader container for draws under the
+/// console's sample mask (`victory_shader::emit::with_pixel_mask`), cached
+/// apart from its plain one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, true)
+}
+
+fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let paired = paired_first(c);
         let run = || {
@@ -178,6 +190,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
                 })
             })
         };
+        let run = || if masked { victory_shader::emit::with_pixel_mask(run) } else { run() };
         let result = if victory_shader::emit::wide_fallback_on() {
             victory_shader::emit::with_wide_fallback_program(&blake3::hash(c).to_hex(), run)
         } else {
@@ -186,7 +199,18 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         result.map_err(|e| e.to_string())
     };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        // The masked translation under a key of its own.
+        Some(cache) => {
+            let build = if masked {
+                let mut key = blake3::Hasher::new();
+                key.update(&build());
+                key.update(b"pixel-mask");
+                *key.finalize().as_bytes()
+            } else {
+                build()
+            };
+            cached(cache, &build, container, translate)
+        }
         None => translate(container),
     }
 }
