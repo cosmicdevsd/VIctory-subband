@@ -1225,7 +1225,8 @@ const PAGE: u64 = 64 << 10;
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once, at the call
 /// (with the line of `VICTORY_THIN` on, earlier submissions may not have
-/// been prepared yet: [`in_order`]).
+/// been prepared yet: [`in_order`]). `VICTORY_LAND_BEFORE_REMAP=1` waits
+/// for overlapping writes of flights already in the air.
 extern "system" fn copy_page_mappings(
     _: This,
     count: u32,
@@ -1299,7 +1300,9 @@ extern "system" fn copy_page_mappings(
     #[cfg(windows)]
     let gathered = crate::twin::before(gathered);
     #[cfg(windows)]
-    in_order();
+    if !in_order() {
+        crate::host::land_before_remap(&gathered);
+    }
     match crate::resource::many_page_mapper() {
         Some(many) => ok &= many(&gathered),
         None => ok &= gathered.iter().fold(true, |ok, &(to, from, len)| map(to, from, len) && ok),
@@ -1329,16 +1332,17 @@ extern "system" fn copy_page_mappings(
 /// the title's thread at each call; what stands at an unmet wait is still
 /// passed).
 #[cfg(windows)]
-fn in_order() {
+fn in_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_MAP_IN_ORDER").is_some_and(|v| v == "1")) {
-        return;
+        return false;
     }
     let began = std::time::Instant::now();
     let _waiting = crate::timeline::span("a page mapping waits for the work before it");
     before_sync();
     crate::host::settle_for_fence();
     crate::twin::ordered(began.elapsed().as_micros() as u64);
+    true
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
