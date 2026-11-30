@@ -90,6 +90,12 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
         // pixels"). The half-size scene keeps a 10 GB card inside its budget.
         add(&serde_json::json!({ "VICTORY_RENDER_SCALE": UNCAPPED_SCENE_SCALE }));
     }
+    // A 32 GB PC: the launcher's "Low RAM" option on both consoles. A run held
+    // 33 GB at its peak there with 86 MB left free (12 fps, textures given
+    // up); these keep less memory spare for reuse and make the windows of
+    // title memory to what is asked for (none of them is a translation
+    // switch, so the shader cache stays).
+    add(&option("low_ram")["on"]["env"]);
     // No frame cap on either console: the launcher's "uncapped" frame-rate
     // choice (no interval; the title's own timers step by the frames it
     // renders, so the game keeps its speed). Bink movies keep the title's
@@ -301,6 +307,16 @@ mod tests {
         assert!(!s.contains_key("VICTORY_COMPOSE_SIZE"));
         assert!(!s.contains_key("VICTORY_RENDER_SCALE"));
         assert_eq!(s["VICTORY_THIN"].as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn low_ram_on_either_console() {
+        for series_x in [true, false] {
+            let s = settings(series_x);
+            assert_eq!(s["VICTORY_LOW_RAM"].as_deref(), Some("1"), "series_x={series_x}");
+            assert_eq!(s["VICTORY_WINDOW_KB"].as_deref(), Some("256"), "series_x={series_x}");
+            assert_eq!(s["VICTORY_WINDOW_TAILS"].as_deref(), Some("1"), "series_x={series_x}");
+        }
     }
 
     #[test]
