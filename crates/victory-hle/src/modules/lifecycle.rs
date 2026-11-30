@@ -266,6 +266,15 @@ extern "system" fn window_proc(
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return 1;
     }
+    // F11: borderless fullscreen and back (a first press, not its repeats).
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN)
+        && wparam == VK_F11
+        && lparam & (1 << 30) == 0
+        && fullscreen_key_on()
+    {
+        toggle_fullscreen(hwnd);
+        return 0;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -289,6 +298,58 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
+    }
+}
+
+const VK_F11: usize = 0x7A;
+
+/// Whether F11 toggles fullscreen (on unless `VICTORY_F11_FULLSCREEN=0`).
+fn fullscreen_key_on() -> bool {
+    std::env::var_os("VICTORY_F11_FULLSCREEN").is_none_or(|v| v != "0")
+}
+
+/// A window made fullscreen by F11: its style and placement before, to put
+/// back on the next press.
+struct Windowed {
+    hwnd: usize,
+    style: isize,
+    placement: wm::WINDOWPLACEMENT,
+}
+
+static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+
+/// Borderless fullscreen on the monitor the window is on, or back to the
+/// window it was: no caption or frame, the monitor's whole rectangle. The
+/// swap chain keeps its buffers; the image is scaled to the window, as with
+/// any window size.
+fn toggle_fullscreen(hwnd: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    let mut saved = WINDOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let flags = wm::SWP_NOOWNERZORDER | wm::SWP_FRAMECHANGED;
+    // SAFETY: the title's own window, on its thread; plain data in and out.
+    unsafe {
+        if let Some(w) = saved.take_if(|w| w.hwnd == hwnd as usize) {
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, w.style);
+            wm::SetWindowPlacement(hwnd, &w.placement);
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags | wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOZORDER);
+            return;
+        }
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+        let mut placement: wm::WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = size_of::<wm::WINDOWPLACEMENT>() as u32;
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = size_of::<MONITORINFO>() as u32;
+        if wm::GetWindowPlacement(hwnd, &mut placement) == 0
+            || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) == 0
+        {
+            return;
+        }
+        let r = monitor.rcMonitor;
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style & !(wm::WS_OVERLAPPEDWINDOW as isize));
+        wm::SetWindowPos(hwnd, wm::HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+        *saved = Some(Windowed { hwnd: hwnd as usize, style, placement });
     }
 }
 
@@ -578,6 +639,55 @@ mod tests {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");
             assert!(!wm::GetPropW(hwnd, TITLE_PROC).is_null());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn f11_makes_the_window_fullscreen_and_back() {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        };
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("game"),
+            wm::WS_OVERLAPPEDWINDOW,
+            50,
+            60,
+            640,
+            360,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let rect = |h| {
+            let mut r: RECT = unsafe { std::mem::zeroed() };
+            // SAFETY: our window, a RECT to fill.
+            unsafe { wm::GetWindowRect(h, &mut r) };
+            (r.left, r.top, r.right, r.bottom)
+        };
+        let before = rect(hwnd);
+        // SAFETY: our window; plain queries and a key press sent to it.
+        unsafe {
+            let mut monitor: MONITORINFO = std::mem::zeroed();
+            monitor.cbSize = size_of::<MONITORINFO>() as u32;
+            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
+            let m = monitor.rcMonitor;
+
+            wm::SendMessageW(hwnd, wm::WM_KEYDOWN, VK_F11, 1);
+            assert_eq!(rect(hwnd), (m.left, m.top, m.right, m.bottom), "the monitor's whole rectangle");
+            assert_eq!(wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) & wm::WS_CAPTION as isize, 0, "no caption");
+            // A held key's repeats do nothing.
+            wm::SendMessageW(hwnd, wm::WM_KEYDOWN, VK_F11, 1 | 1 << 30);
+            assert_eq!(rect(hwnd), (m.left, m.top, m.right, m.bottom));
+
+            wm::SendMessageW(hwnd, wm::WM_KEYDOWN, VK_F11, 1);
+            assert_eq!(rect(hwnd), before, "back where it was");
+            assert_ne!(wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) & wm::WS_CAPTION as isize, 0, "its caption back");
             wm::DestroyWindow(hwnd);
         }
     }
