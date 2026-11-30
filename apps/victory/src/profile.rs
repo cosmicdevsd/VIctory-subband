@@ -5,9 +5,9 @@
 //!
 //! The switches are the launcher's, read from the same files it reads
 //! (`apps/vi-launcher/base.json`, `scripts/launcher/options.json`): the base,
-//! the fast set and no ray tracing, then the Series X profile and the
-//! `rtx_3080` option on top. This build is Series X only: with the built-in
-//! profile, `run` always runs as a Series X, whatever `--console` says.
+//! the fast set and no ray tracing, then with `--console series-x` (the
+//! default) the Series X profile and the `rtx_3080` option on top. With
+//! `--console series-s` the base alone, the 8 GB build's default run.
 //!
 //! Before a run with `--execute` it pre-caches ([`precache`]): the game's
 //! shaders translated (when this `victory.exe` has not translated them yet),
@@ -53,7 +53,7 @@ pub(crate) fn applied() -> bool {
 
 /// The switches of the built-in run: `Some(value)` to set, `None` to leave
 /// out (a profile's empty value takes a base switch away).
-pub(crate) fn settings() -> BTreeMap<String, Option<String>> {
+pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
     let base: Value = serde_json::from_str(BASE_JSON).expect("apps/vi-launcher/base.json");
     let options: Value = serde_json::from_str(OPTIONS_JSON).expect("scripts/launcher/options.json");
     let mut out = BTreeMap::new();
@@ -75,12 +75,20 @@ pub(crate) fn settings() -> BTreeMap<String, Option<String>> {
     };
     // The performance panel, on by default in the launcher.
     add(&option("performance_panel")["on"]["env"]);
-    let profile = option("profile");
-    if let Some(x) = profile["values"].as_array().and_then(|v| v.iter().find(|c| c["value"] == "series-x")) {
-        add(&x["effect"]["env"]);
+    if series_x {
+        let profile = option("profile");
+        if let Some(x) = profile["values"].as_array().and_then(|v| v.iter().find(|c| c["value"] == "series-x")) {
+            add(&x["effect"]["env"]);
+        }
+        add(&option("rtx_3080")["on"]["env"]);
     }
-    add(&option("rtx_3080")["on"]["env"]);
     out
+}
+
+/// Whether the arguments ask for the Series S (`--console series-s` or
+/// `--console=series-s`); every other run is a Series X one.
+fn series_s(args: &[String]) -> bool {
+    args.windows(2).any(|w| w[0] == "--console" && w[1] == "series-s") || args.iter().any(|a| a == "--console=series-s")
 }
 
 /// Applies the built-in run to the process environment when nothing else
@@ -99,8 +107,9 @@ pub(crate) unsafe fn apply() -> Option<usize> {
     if chosen {
         return None;
     }
+    let args: Vec<String> = std::env::args().collect();
     let mut set = 0;
-    for (k, v) in settings() {
+    for (k, v) in settings(!series_s(&args)) {
         if let Some(v) = v {
             // SAFETY: forwarded from this function's contract.
             unsafe { std::env::set_var(k, v) };
@@ -162,7 +171,10 @@ pub(crate) fn precache(exe: &Path) {
     let Ok(cfg) = victory_core::Config::load() else { return };
     let game_dir = exe.parent().unwrap_or(Path::new("."));
     let _ = std::fs::create_dir_all(&cfg.cache_dir);
-    let stamp_file = cfg.cache_dir.join("victory-3080-shaders.txt");
+    // One stamp per console: their profiles translate with different switches.
+    let args: Vec<String> = std::env::args().collect();
+    let console = if series_s(&args) { "series-s" } else { "series-x" };
+    let stamp_file = cfg.cache_dir.join(format!("victory-3080-shaders-{console}.txt"));
     let stamp = shaders_stamp(&me, game_dir);
     if std::fs::read_to_string(&stamp_file).ok().as_deref().map(str::trim) == Some(stamp.as_str()) {
         eprintln!("victory-3080: pre-cache: shaders already translated by this build");
@@ -192,8 +204,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_3080_profile() {
-        let s = settings();
+    fn series_x_is_the_3080_profile() {
+        let s = settings(true);
         assert_eq!(s["VICTORY_COMPOSE_SIZE"].as_deref(), Some("2560x1440"));
         assert_eq!(s["VICTORY_RENDER_SCALE"].as_deref(), Some("0.75"));
         assert_eq!(s["VICTORY_WAVE_WIDE_FALLBACK"].as_deref(), Some("1"));
@@ -205,9 +217,28 @@ mod tests {
     }
 
     #[test]
+    fn series_s_is_the_base_run() {
+        let s = settings(false);
+        assert_eq!(s["VICTORY_AMBIENT_OUTSIDE"].as_deref(), Some("1:0.16"));
+        assert!(!s.contains_key("VICTORY_COMPOSE_SIZE"));
+        assert!(!s.contains_key("VICTORY_RENDER_SCALE"));
+        assert_eq!(s["VICTORY_THIN"].as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn the_console_argument() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(series_s(&a(&["victory", "run", "x.exe", "--execute", "--console", "series-s"])));
+        assert!(series_s(&a(&["victory", "run", "x.exe", "--console=series-s"])));
+        assert!(!series_s(&a(&["victory", "run", "x.exe", "--console", "series-x"])));
+        assert!(!series_s(&a(&["victory", "shaders", "D:\\game"])));
+    }
+
+    #[test]
     fn the_pipeline_book_is_on() {
-        // warm --used builds what runs with the book write down.
-        assert_eq!(settings()["VICTORY_PIPELINE_BOOK"].as_deref(), Some("1"));
+        // warm --used builds what runs with the book write down, on both consoles.
+        assert_eq!(settings(true)["VICTORY_PIPELINE_BOOK"].as_deref(), Some("1"));
+        assert_eq!(settings(false)["VICTORY_PIPELINE_BOOK"].as_deref(), Some("1"));
     }
 
     #[test]
