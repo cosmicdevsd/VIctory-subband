@@ -160,22 +160,56 @@ fn step(me: &Path, what: &str, args: &[&OsStr]) -> bool {
     }
 }
 
+/// The stamp file and its line for `game_dir` with this build and the
+/// console the arguments ask for: one stamp per console, since their
+/// profiles translate with different switches.
+fn stamp_for(game_dir: &Path) -> Option<(std::path::PathBuf, String)> {
+    let me = std::env::current_exe().ok()?;
+    let cfg = victory_core::Config::load().ok()?;
+    let _ = std::fs::create_dir_all(&cfg.cache_dir);
+    let args: Vec<String> = std::env::args().collect();
+    let console = if series_s(&args) { "series-s" } else { "series-x" };
+    Some((cfg.cache_dir.join(format!("victory-3080-shaders-{console}.txt")), shaders_stamp(&me, game_dir)))
+}
+
+/// Notes that this build translated `game_dir`'s shaders with the built-in
+/// profile (`translate --cache`, XSEmu's warm-up), so the next run skips it.
+pub(crate) fn mark_translated(game_dir: &Path) {
+    if let Some((file, stamp)) = stamp_for(game_dir) {
+        let _ = std::fs::write(file, stamp);
+    }
+}
+
+/// Builds the pipelines earlier runs recorded into the NVIDIA driver cache
+/// (`warm --used`, which skips those made for this driver already), when
+/// there are any.
+pub(crate) fn warm_recorded() {
+    let Ok(me) = std::env::current_exe() else { return };
+    let Ok(cfg) = victory_core::Config::load() else { return };
+    let pipelines = cfg.cache_dir.join("pipelines");
+    let recorded = |name: &str| std::fs::metadata(pipelines.join(name)).is_ok_and(|m| m.len() > 0);
+    if !(recorded("known-pipelines.bin") && recorded("early-pipelines.txt")) {
+        eprintln!("victory-3080: pre-cache: no pipelines recorded yet; a run records them and the next warm-up builds them");
+        return;
+    }
+    let jobs = warm_jobs().to_string();
+    step(
+        &me,
+        "building recorded pipelines into the NVIDIA driver cache",
+        &[OsStr::new("warm"), OsStr::new("--used"), OsStr::new("--jobs"), OsStr::new(&jobs)],
+    );
+}
+
 /// Pre-caches before a run of `exe`: its folder's shaders translated once per
-/// `victory.exe`, then the recorded pipelines built for the NVIDIA driver.
-/// `VICTORY_PRECACHE=0` skips it.
+/// `victory.exe` (unless XSEmu's warm-up did it), then the recorded
+/// pipelines built for the NVIDIA driver. `VICTORY_PRECACHE=0` skips it.
 pub(crate) fn precache(exe: &Path) {
     if std::env::var_os("VICTORY_PRECACHE").is_some_and(|v| v == "0") {
         return;
     }
     let Ok(me) = std::env::current_exe() else { return };
-    let Ok(cfg) = victory_core::Config::load() else { return };
     let game_dir = exe.parent().unwrap_or(Path::new("."));
-    let _ = std::fs::create_dir_all(&cfg.cache_dir);
-    // One stamp per console: their profiles translate with different switches.
-    let args: Vec<String> = std::env::args().collect();
-    let console = if series_s(&args) { "series-s" } else { "series-x" };
-    let stamp_file = cfg.cache_dir.join(format!("victory-3080-shaders-{console}.txt"));
-    let stamp = shaders_stamp(&me, game_dir);
+    let Some((stamp_file, stamp)) = stamp_for(game_dir) else { return };
     if std::fs::read_to_string(&stamp_file).ok().as_deref().map(str::trim) == Some(stamp.as_str()) {
         eprintln!("victory-3080: pre-cache: shaders already translated by this build");
     } else if step(
@@ -185,18 +219,7 @@ pub(crate) fn precache(exe: &Path) {
     ) {
         let _ = std::fs::write(&stamp_file, &stamp);
     }
-    let pipelines = cfg.cache_dir.join("pipelines");
-    let recorded = |name: &str| std::fs::metadata(pipelines.join(name)).is_ok_and(|m| m.len() > 0);
-    if !(recorded("known-pipelines.bin") && recorded("early-pipelines.txt")) {
-        eprintln!("victory-3080: pre-cache: no pipelines recorded yet; this run records them and the next one builds them");
-        return;
-    }
-    let jobs = warm_jobs().to_string();
-    step(
-        &me,
-        "building recorded pipelines into the NVIDIA driver cache",
-        &[OsStr::new("warm"), OsStr::new("--used"), OsStr::new("--jobs"), OsStr::new(&jobs)],
-    );
+    warm_recorded();
 }
 
 #[cfg(test)]

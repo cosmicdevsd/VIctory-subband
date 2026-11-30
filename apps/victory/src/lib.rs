@@ -115,6 +115,12 @@ enum Command {
         /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
         #[arg(long)]
         warm: Option<PathBuf>,
+        /// The pre-cache XSEmu Launcher's warm-up runs (`translate --cache
+        /// --pipelines --jobs N <game dir>`): every shader translated into the
+        /// cache (as `shaders`), then with `--pipelines` the pipelines earlier
+        /// runs recorded built into the driver's cache (as `warm --used`).
+        #[arg(long)]
+        cache: bool,
     },
     /// Translate every shader found (as `translate` finds them) into the
     /// shader cache, so that no run has to: a few minutes, once per change
@@ -277,7 +283,19 @@ pub fn main() -> Result<()> {
             walk_report,
             jobs,
             warm,
+            cache,
         } => {
+            if cache {
+                let game_dir = paths.iter().find(|p| p.is_dir()).cloned();
+                translate::precompile(paths, jobs)?;
+                if let (true, Some(dir)) = (profile::applied(), game_dir) {
+                    profile::mark_translated(&dir);
+                }
+                if pipelines {
+                    profile::warm_recorded();
+                }
+                return Ok(());
+            }
             // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
             if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_view_heap_limit(n);
