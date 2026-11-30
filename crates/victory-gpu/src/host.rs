@@ -11656,7 +11656,7 @@ impl Meter {
 }
 
 /// The name the window's caption starts with.
-const CAPTION: &str = "Brazil";
+const CAPTION: &str = "VIctory-3080";
 
 static TITLE_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 

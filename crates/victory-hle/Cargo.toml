@@ -47,6 +47,7 @@ windows = { workspace = true, optional = true, features = [
 ] }
 # `#[implement]` names it.
 windows-core = { workspace = true, optional = true }
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
 tempfile.workspace = true

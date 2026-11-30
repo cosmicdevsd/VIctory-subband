@@ -1,5 +1,6 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
+//! (host slots 0-3), and PlayStation pads over HID fill the slots XInput
+//! leaves empty (`playstation.rs`); while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect.
@@ -56,6 +57,8 @@ const RIGHT_STICK: u32 = 0x2000;
 #[cfg(windows)]
 #[path = "mnk.rs"]
 pub(super) mod mnk;
+#[path = "playstation.rs"]
+mod playstation;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -1188,6 +1191,24 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// PlayStation pads over HID, and which of them each slot shows.
+        playstation: super::playstation::host::Pads,
+        playstation_in: [Option<usize>; PADS],
+    }
+
+    impl Host {
+        /// A PlayStation pad for a slot XInput leaves empty: the first such
+        /// slot shows the first pad, and so on.
+        fn playstation(&mut self, slot: usize) -> Option<PadState> {
+            self.playstation_in[slot] = None;
+            if !super::playstation::host::enabled() {
+                return None;
+            }
+            let n = (0..slot).filter(|&s| self.playstation_in[s].is_some() || self.empty_until[s].is_some()).count();
+            let state = self.playstation.pad(n)?;
+            self.playstation_in[slot] = Some(n);
+            Some(state)
+        }
     }
 
     impl Source for Host {
@@ -1196,18 +1217,21 @@ mod host {
             if super::mnk::enabled() {
                 return None;
             }
-            if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
-            }
             let mut state = XINPUT_STATE::default();
-            // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
-                self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
-            }
-            self.empty_until[slot] = None;
+            let xinput = !self.empty_until[slot].is_some_and(|until| Instant::now() < until)
+                // SAFETY: room for the state.
+                && unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            let mut pad = if xinput {
+                self.empty_until[slot] = None;
+                self.playstation_in[slot] = None;
+                convert(&state.Gamepad)
+            } else {
+                if self.empty_until[slot].is_none_or(|until| Instant::now() >= until) {
+                    self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                }
+                self.playstation(slot)?
+            };
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1263,6 +1287,10 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if let Some(n) = self.playstation_in[slot] {
+                self.playstation.rumble(n, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
