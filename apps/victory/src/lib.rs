@@ -290,6 +290,7 @@ pub fn main() -> Result<()> {
                 translate::precompile(paths, jobs)?;
                 if let (true, Some(dir)) = (profile::applied(), game_dir) {
                     profile::mark_translated(&dir);
+                    profile::translate_series_s_too(&dir);
                 }
                 if pipelines {
                     profile::warm_recorded();

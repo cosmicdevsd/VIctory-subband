@@ -179,23 +179,59 @@ fn step(me: &Path, what: &str, args: &[&OsStr]) -> bool {
     }
 }
 
-/// The stamp file and its line for `game_dir` with this build and the
-/// console the arguments ask for: one stamp per console, since their
-/// profiles translate with different switches.
-fn stamp_for(game_dir: &Path) -> Option<(std::path::PathBuf, String)> {
+/// Whether this process's arguments ask for the Series S.
+fn this_is_series_s() -> bool {
+    series_s(&std::env::args().collect::<Vec<_>>())
+}
+
+/// The stamp file and its line for `game_dir` with this build and a
+/// console: one stamp per console, since their profiles translate with
+/// different switches.
+fn stamp_for(game_dir: &Path, series_s: bool) -> Option<(std::path::PathBuf, String)> {
     let me = std::env::current_exe().ok()?;
     let cfg = victory_core::Config::load().ok()?;
     let _ = std::fs::create_dir_all(&cfg.cache_dir);
-    let args: Vec<String> = std::env::args().collect();
-    let console = if series_s(&args) { "series-s" } else { "series-x" };
+    let console = if series_s { "series-s" } else { "series-x" };
     Some((cfg.cache_dir.join(format!("victory-3080-shaders-{console}.txt")), shaders_stamp(&me, game_dir)))
 }
 
 /// Notes that this build translated `game_dir`'s shaders with the built-in
 /// profile (`translate --cache`, XSEmu's warm-up), so the next run skips it.
 pub(crate) fn mark_translated(game_dir: &Path) {
-    if let Some((file, stamp)) = stamp_for(game_dir) {
+    if let Some((file, stamp)) = stamp_for(game_dir, this_is_series_s()) {
         let _ = std::fs::write(file, stamp);
+    }
+}
+
+/// XSEmu's warm-up names no console, so it translates as a Series X. This
+/// translates the Series S's set too, in a child given the Series S
+/// profile's switches, so that a Series S run does not translate them at its
+/// start (minutes with no window).
+pub(crate) fn translate_series_s_too(game_dir: &Path) {
+    if this_is_series_s() {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let mut child = Command::new(&me);
+    child.args([OsStr::new("shaders"), game_dir.as_os_str()]);
+    // The child sees settings of ours, so its own built-in profile stands aside.
+    for (k, _) in settings(true).into_iter().chain(settings(false)) {
+        child.env_remove(k);
+    }
+    for (k, v) in settings(false) {
+        if let Some(v) = v {
+            child.env(k, v);
+        }
+    }
+    eprintln!("victory-3080: pre-cache: translating the Series S shaders too...");
+    match child.status() {
+        Ok(s) if s.success() => {
+            if let Some((file, stamp)) = stamp_for(game_dir, true) {
+                let _ = std::fs::write(file, stamp);
+            }
+        }
+        Ok(s) => eprintln!("victory-3080: pre-cache: the Series S shaders ended with {s}; a Series S run translates the rest"),
+        Err(e) => eprintln!("victory-3080: pre-cache: the Series S shaders could not start ({e})"),
     }
 }
 
@@ -228,12 +264,12 @@ pub(crate) fn precache(exe: &Path) {
     }
     let Ok(me) = std::env::current_exe() else { return };
     let game_dir = exe.parent().unwrap_or(Path::new("."));
-    let Some((stamp_file, stamp)) = stamp_for(game_dir) else { return };
+    let Some((stamp_file, stamp)) = stamp_for(game_dir, this_is_series_s()) else { return };
     if std::fs::read_to_string(&stamp_file).ok().as_deref().map(str::trim) == Some(stamp.as_str()) {
         eprintln!("victory-3080: pre-cache: shaders already translated by this build");
     } else if step(
         &me,
-        "translating the game's shaders (minutes, once per build)",
+        "translating the game's shaders (minutes, once per build; run XSEmu's Warm-up to do it ahead)",
         &[OsStr::new("shaders"), game_dir.as_os_str()],
     ) {
         let _ = std::fs::write(&stamp_file, &stamp);
