@@ -6,9 +6,11 @@
 //! The switches are the launcher's, read from the same files it reads
 //! (`apps/vi-launcher/base.json`, `scripts/launcher/options.json`): the base,
 //! the fast set and no ray tracing, then with `--console series-x` (the
-//! default) the Series X profile and the `rtx_3080` option on top. With
-//! `--console series-s` the 8 GB build's default run at 60 fps (the
-//! launcher's "60" frame-rate choice).
+//! default) the Series X profile and the `rtx_3080` option on top (its scene
+//! at half size, for the memory frames in flight take uncapped). With
+//! `--console series-s` the 8 GB build's default run. Both without a frame
+//! cap (the launcher's "uncapped" choice), aimed at about 45 fps on a 10 GB
+//! card with Series S.
 //!
 //! Before a run with `--execute` it pre-caches ([`precache`]): the game's
 //! shaders translated (when this `victory.exe` has not translated them yet),
@@ -82,16 +84,25 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
             add(&x["effect"]["env"]);
         }
         add(&option("rtx_3080")["on"]["env"]);
-    } else {
-        // Series S at 60 fps: the launcher's "60" frame-rate choice (the frame
-        // interval and the title's own timers stepped to it).
-        let rate = option("frame_rate");
-        if let Some(sixty) = rate["values"].as_array().and_then(|v| v.iter().find(|c| c["value"] == "60")) {
-            add(&sixty["effect"]["env"]);
-        }
+        // Uncapped, more frames are in flight: on an 8 GB card the half-size
+        // scene already went 0.9 GB over budget so (docs/BENCHMARKS.md), and a
+        // larger scene buys no frame rate ("the card is not limited by
+        // pixels"). The half-size scene keeps a 10 GB card inside its budget.
+        add(&serde_json::json!({ "VICTORY_RENDER_SCALE": UNCAPPED_SCENE_SCALE }));
+    }
+    // No frame cap on either console: the launcher's "uncapped" frame-rate
+    // choice (no interval; the title's own timers step by the frames it
+    // renders, so the game keeps its speed). Bink movies keep the title's
+    // 30 Hz floor.
+    let rate = option("frame_rate");
+    if let Some(uncapped) = rate["values"].as_array().and_then(|v| v.iter().find(|c| c["value"] == "uncapped")) {
+        add(&uncapped["effect"]["env"]);
     }
     out
 }
+
+/// The Series X scene scale of the uncapped built-in run.
+const UNCAPPED_SCENE_SCALE: &str = "0.5";
 
 /// Whether the arguments ask for the Series S (`--console series-s` or
 /// `--console=series-s`); every other run is a Series X one.
@@ -238,7 +249,7 @@ mod tests {
     fn series_x_is_the_3080_profile() {
         let s = settings(true);
         assert_eq!(s["VICTORY_COMPOSE_SIZE"].as_deref(), Some("2560x1440"));
-        assert_eq!(s["VICTORY_RENDER_SCALE"].as_deref(), Some("0.75"));
+        assert_eq!(s["VICTORY_RENDER_SCALE"].as_deref(), Some("0.5"));
         assert_eq!(s["VICTORY_WAVE_WIDE_FALLBACK"].as_deref(), Some("1"));
         assert_eq!(s["VICTORY_RT_MISS"].as_deref(), Some("1"));
         assert_eq!(s["VICTORY_PANEL"].as_deref(), Some("1"));
@@ -254,16 +265,15 @@ mod tests {
         assert!(!s.contains_key("VICTORY_COMPOSE_SIZE"));
         assert!(!s.contains_key("VICTORY_RENDER_SCALE"));
         assert_eq!(s["VICTORY_THIN"].as_deref(), Some("1"));
-        // At 60 fps, with the title's timers stepped to it.
-        assert_eq!(s["VICTORY_FRAME_INTERVAL_US"].as_deref(), Some("16667"));
-        assert_eq!(s["VICTORY_FRAME_TIMING"].as_deref(), Some("1"));
     }
 
     #[test]
-    fn series_x_keeps_the_titles_30() {
-        let s = settings(true);
-        assert!(!s.contains_key("VICTORY_FRAME_INTERVAL_US"));
-        assert!(!s.contains_key("VICTORY_FRAME_TIMING"));
+    fn no_frame_cap_on_either_console() {
+        for series_x in [true, false] {
+            let s = settings(series_x);
+            assert_eq!(s["VICTORY_FRAME_INTERVAL_US"].as_deref(), Some("0"), "series_x={series_x}");
+            assert_eq!(s["VICTORY_FRAME_TIMING"].as_deref(), Some("1"), "series_x={series_x}");
+        }
     }
 
     #[test]
