@@ -251,7 +251,7 @@ pub fn main() -> Result<()> {
     let cli = Cli::parse();
     // SAFETY: still one thread; nothing has read the settings yet.
     if let Some(n) = unsafe { profile::apply() } {
-        eprintln!("victory-3080: built-in RTX 3080 profile, {n} switches (VICTORY_BUILTIN_PROFILE=0 turns it off)");
+        eprintln!("victory-subband: built-in RTX 3080 profile, {n} switches (VICTORY_BUILTIN_PROFILE=0 turns it off)");
     }
     for pair in &cli.set {
         let (name, value) = pair

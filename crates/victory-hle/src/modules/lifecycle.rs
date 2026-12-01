@@ -154,7 +154,7 @@ pub extern "system" fn CreateWindowExA(
 fn caption(parent: HWND, hwnd: HWND) {
     if parent.is_null() && !hwnd.is_null() {
         // SAFETY: a window this thread just created, and a NUL-terminated text.
-        unsafe { wm::SetWindowTextW(hwnd, w!("VIctory-3080")) };
+        unsafe { wm::SetWindowTextW(hwnd, w!("VIctory-subband")) };
     }
 }
 
@@ -634,7 +634,7 @@ mod tests {
         // SAFETY: our window; the buffer holds 32 characters.
         unsafe {
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
-            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "VIctory-3080");
+            assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "VIctory-subband");
             wm::SetWindowTextW(hwnd, w!("after"));
             let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), 32);
             assert_eq!(String::from_utf16_lossy(&text[..n as usize]), "after");

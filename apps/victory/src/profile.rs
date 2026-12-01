@@ -242,15 +242,15 @@ fn warm_jobs() -> usize {
 /// Runs one pre-cache step as a child of this executable; a failure is
 /// reported and the run goes on (whatever is missing is made at first use).
 fn step(me: &Path, what: &str, args: &[&OsStr]) -> bool {
-    eprintln!("victory-3080: pre-cache: {what}...");
+    eprintln!("victory-subband: pre-cache: {what}...");
     match Command::new(me).args(args).env_remove("VICTORY_LOG_FILE").status() {
         Ok(s) if s.success() => true,
         Ok(s) => {
-            eprintln!("victory-3080: pre-cache: {what} ended with {s}; the run goes on");
+            eprintln!("victory-subband: pre-cache: {what} ended with {s}; the run goes on");
             false
         }
         Err(e) => {
-            eprintln!("victory-3080: pre-cache: {what} could not start ({e}); the run goes on");
+            eprintln!("victory-subband: pre-cache: {what} could not start ({e}); the run goes on");
             false
         }
     }
@@ -300,15 +300,15 @@ pub(crate) fn translate_series_s_too(game_dir: &Path) {
             child.env(k, v);
         }
     }
-    eprintln!("victory-3080: pre-cache: translating the Series S shaders too...");
+    eprintln!("victory-subband: pre-cache: translating the Series S shaders too...");
     match child.status() {
         Ok(s) if s.success() => {
             if let Some((file, stamp)) = stamp_for(game_dir, true) {
                 let _ = std::fs::write(file, stamp);
             }
         }
-        Ok(s) => eprintln!("victory-3080: pre-cache: the Series S shaders ended with {s}; a Series S run translates the rest"),
-        Err(e) => eprintln!("victory-3080: pre-cache: the Series S shaders could not start ({e})"),
+        Ok(s) => eprintln!("victory-subband: pre-cache: the Series S shaders ended with {s}; a Series S run translates the rest"),
+        Err(e) => eprintln!("victory-subband: pre-cache: the Series S shaders could not start ({e})"),
     }
 }
 
@@ -321,7 +321,7 @@ pub(crate) fn warm_recorded() {
     let pipelines = cfg.cache_dir.join("pipelines");
     let recorded = |name: &str| std::fs::metadata(pipelines.join(name)).is_ok_and(|m| m.len() > 0);
     if !(recorded("known-pipelines.bin") && recorded("early-pipelines.txt")) {
-        eprintln!("victory-3080: pre-cache: no pipelines recorded yet; a run records them and the next warm-up builds them");
+        eprintln!("victory-subband: pre-cache: no pipelines recorded yet; a run records them and the next warm-up builds them");
         return;
     }
     let jobs = warm_jobs().to_string();
@@ -343,7 +343,7 @@ pub(crate) fn precache(exe: &Path) {
     let game_dir = exe.parent().unwrap_or(Path::new("."));
     let Some((stamp_file, stamp)) = stamp_for(game_dir, this_is_series_s()) else { return };
     if std::fs::read_to_string(&stamp_file).ok().as_deref().map(str::trim) == Some(stamp.as_str()) {
-        eprintln!("victory-3080: pre-cache: shaders already translated by this build");
+        eprintln!("victory-subband: pre-cache: shaders already translated by this build");
     } else if step(
         &me,
         "translating the game's shaders (minutes, once per build; run XSEmu's Warm-up to do it ahead)",
