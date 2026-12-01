@@ -42,6 +42,7 @@ const NEUTRAL: &[&str] = &[
     "VICTORY_LOG",
     "VICTORY_KEYS",
     "VICTORY_BUILTIN_PROFILE",
+    "VICTORY_LOG_FILE",
     "VICTORY_PRECACHE",
     "VICTORY_PRECACHE_JOBS",
 ];
@@ -96,6 +97,12 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
     // title memory to what is asked for (none of them is a translation
     // switch, so the shader cache stays).
     add(&option("low_ram")["on"]["env"]);
+    // Pink and purple foliage outdoors (README: "purple dots on trees"): the
+    // screen probes' resolve leaves leftovers of other memory in the light
+    // image, magenta or violet, which the raise let through. This drops them
+    // where the raise runs outdoors; the sky and sunsets are not touched.
+    // Not a translation switch.
+    add(&serde_json::json!({ "VICTORY_AMBIENT_DROP_VIOLET": "1" }));
     // No frame cap on either console: the launcher's "uncapped" frame-rate
     // choice (no interval; the title's own timers step by the frames it
     // renders, so the game keeps its speed). Bink movies keep the title's
@@ -109,6 +116,40 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
 
 /// The Series X scene scale of the uncapped built-in run.
 const UNCAPPED_SCENE_SCALE: &str = "0.5";
+
+/// The runs' log files kept beside the title's data.
+const LOGS_KEPT: usize = 5;
+
+/// A `run` under a front end that names the data folder (XSEmu does) and
+/// keeps no output: its log goes to `<data dir>/logs/run-<time>.log` too
+/// (`VICTORY_LOG_FILE`), the newest five kept. Set before logging starts.
+///
+/// # Safety
+/// Only while the process has one thread and nothing has read the settings.
+pub(crate) unsafe fn log_file_for_run() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) != Some("run") || std::env::var_os("VICTORY_LOG_FILE").is_some() {
+        return;
+    }
+    let Some(data) = std::env::var_os("VICTORY_DATA_DIR").filter(|d| !d.is_empty()) else { return };
+    let dir = std::path::PathBuf::from(data).join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    // The oldest go, so this one is the fifth.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        let mut logs: Vec<_> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("run-") && n.ends_with(".log")))
+            .collect();
+        logs.sort();
+        while logs.len() >= LOGS_KEPT {
+            let _ = std::fs::remove_file(logs.remove(0));
+        }
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // SAFETY: forwarded from this function's contract.
+    unsafe { std::env::set_var("VICTORY_LOG_FILE", dir.join(format!("run-{secs}.log"))) };
+}
 
 /// Whether the arguments ask for the Series S (`--console series-s` or
 /// `--console=series-s`); every other run is a Series X one.
@@ -172,7 +213,7 @@ fn warm_jobs() -> usize {
 /// reported and the run goes on (whatever is missing is made at first use).
 fn step(me: &Path, what: &str, args: &[&OsStr]) -> bool {
     eprintln!("victory-3080: pre-cache: {what}...");
-    match Command::new(me).args(args).status() {
+    match Command::new(me).args(args).env_remove("VICTORY_LOG_FILE").status() {
         Ok(s) if s.success() => true,
         Ok(s) => {
             eprintln!("victory-3080: pre-cache: {what} ended with {s}; the run goes on");
@@ -219,7 +260,7 @@ pub(crate) fn translate_series_s_too(game_dir: &Path) {
     }
     let Ok(me) = std::env::current_exe() else { return };
     let mut child = Command::new(&me);
-    child.args([OsStr::new("shaders"), game_dir.as_os_str()]);
+    child.args([OsStr::new("shaders"), game_dir.as_os_str()]).env_remove("VICTORY_LOG_FILE");
     // The child sees settings of ours, so its own built-in profile stands aside.
     for (k, _) in settings(true).into_iter().chain(settings(false)) {
         child.env_remove(k);
@@ -307,6 +348,13 @@ mod tests {
         assert!(!s.contains_key("VICTORY_COMPOSE_SIZE"));
         assert!(!s.contains_key("VICTORY_RENDER_SCALE"));
         assert_eq!(s["VICTORY_THIN"].as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn violet_leftovers_dropped_on_either_console() {
+        for series_x in [true, false] {
+            assert_eq!(settings(series_x)["VICTORY_AMBIENT_DROP_VIOLET"].as_deref(), Some("1"), "series_x={series_x}");
+        }
     }
 
     #[test]

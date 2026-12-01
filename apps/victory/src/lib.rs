@@ -240,6 +240,8 @@ pub fn main() -> Result<()> {
         println!("{}", version_line());
         return Ok(());
     }
+    // SAFETY: still one thread; nothing has read the settings yet.
+    unsafe { profile::log_file_for_run() };
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
