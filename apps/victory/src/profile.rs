@@ -97,6 +97,12 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
     // title memory to what is asked for (none of them is a translation
     // switch, so the shader cache stays).
     add(&option("low_ram")["on"]["env"]);
+    // But the title-memory windows stay on the default 4 MiB grid. On this PC
+    // the 256 KiB grid held 4.5 GB in 7,077 windows (a 4 MiB run elsewhere:
+    // 4.1 GB in about 1,500) and sent 7,645 ranges a frame, while the thread
+    // that prepares the card's work took 80 ms a frame: no memory saved, the
+    // CPU's time spent.
+    add(&serde_json::json!({ "VICTORY_WINDOW_KB": "", "VICTORY_WINDOW_TAILS": "" }));
     // Pink and purple foliage outdoors (README: "purple dots on trees"): the
     // screen probes' resolve leaves leftovers of other memory in the light
     // image, magenta or violet, which the raise let through. This drops them
@@ -362,8 +368,10 @@ mod tests {
         for series_x in [true, false] {
             let s = settings(series_x);
             assert_eq!(s["VICTORY_LOW_RAM"].as_deref(), Some("1"), "series_x={series_x}");
-            assert_eq!(s["VICTORY_WINDOW_KB"].as_deref(), Some("256"), "series_x={series_x}");
-            assert_eq!(s["VICTORY_WINDOW_TAILS"].as_deref(), Some("1"), "series_x={series_x}");
+            assert_eq!(s["VICTORY_D3D12_DRED"].as_deref(), Some("0"), "series_x={series_x}");
+            // The default 4 MiB windows: the finer grid saved nothing here.
+            assert_eq!(s.get("VICTORY_WINDOW_KB"), Some(&None), "series_x={series_x}");
+            assert_eq!(s.get("VICTORY_WINDOW_TAILS"), Some(&None), "series_x={series_x}");
         }
     }
 
