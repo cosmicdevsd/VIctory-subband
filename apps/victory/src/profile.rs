@@ -103,6 +103,30 @@ pub(crate) fn settings(series_x: bool) -> BTreeMap<String, Option<String>> {
     // that prepares the card's work took 80 ms a frame: no memory saved, the
     // CPU's time spent.
     add(&serde_json::json!({ "VICTORY_WINDOW_KB": "", "VICTORY_WINDOW_TAILS": "" }));
+    // The CPU side, from the run of 30 Nov on a Ryzen 7 5800X (Series S, open
+    // world): the thread that prepares the card's work took 50 ms a frame and
+    // the title's page-mapping calls 689 s in 45 minutes (0.2 to 553 ms
+    // each), waiting for the process's address-space lock that every
+    // protection change of our write guards takes too. None of these is a
+    // translation switch.
+    // - The list threads by the processor count, as VIctory-Neo found: eight
+    //   on a processor of one group of cores stood in the title's way (frames
+    //   over 50 ms halved with three on six cores, the same frame rate). A
+    //   quarter of the logical processors, two to eight: four on a 5800X.
+    // - A store that faults into a guarded block is done beside the guard, so
+    //   the block keeps its protection (VIctory-NVIDIA has it on): fewer
+    //   protection changes in the lock the mapping calls wait for.
+    // - The GPU's page-mapping copies map runs of pages as one view and pass
+    //   over pages that show their page already, where they made an unmap and
+    //   a map per 64 KiB page (13 % of the title's main thread while walking,
+    //   by an earlier profile).
+    let list_threads = std::thread::available_parallelism().map_or(8, |n| n.get() / 4).clamp(2, 8);
+    add(&serde_json::json!({
+        "VICTORY_THIN_THREADS": list_threads.to_string(),
+        "VICTORY_STORE_BESIDE": "1",
+        "VICTORY_MAP_RUNS": "1",
+        "VICTORY_MAP_SAME": "1",
+    }));
     // Pink and purple foliage outdoors (README: "purple dots on trees"): the
     // screen probes' resolve leaves leftovers of other memory in the light
     // image, magenta or violet, which the raise let through. This drops them
@@ -354,6 +378,19 @@ mod tests {
         assert!(!s.contains_key("VICTORY_COMPOSE_SIZE"));
         assert!(!s.contains_key("VICTORY_RENDER_SCALE"));
         assert_eq!(s["VICTORY_THIN"].as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn cpu_side_switches_on_either_console() {
+        let cores = std::thread::available_parallelism().unwrap().get();
+        for series_x in [true, false] {
+            let s = settings(series_x);
+            let threads: usize = s["VICTORY_THIN_THREADS"].as_deref().unwrap().parse().unwrap();
+            assert_eq!(threads, (cores / 4).clamp(2, 8), "series_x={series_x}");
+            for k in ["VICTORY_STORE_BESIDE", "VICTORY_MAP_RUNS", "VICTORY_MAP_SAME"] {
+                assert_eq!(s[k].as_deref(), Some("1"), "{k} series_x={series_x}");
+            }
+        }
     }
 
     #[test]
